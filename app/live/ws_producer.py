@@ -51,7 +51,7 @@ async def _run_async_producer(stock: str):
                         continue
                     payload = {k: (json.dumps(v) if isinstance(v, (dict, list, type(None))) else v)
                                for k, v in tick['data'].items()}
-                    r.xadd(stock, payload, maxlen=10000)
+                    r.xadd(stock, payload)  # ponytail: unbounded; delta_main flushdb on start caps it at one session. Offset-tracking trimmer if memory bites.
                     if key is not None:
                         last_offset = offset  # only once it's in the stream
                     print(f"[PRODUCER] {stock}: {payload.get('last_price')} @ {payload.get('timestamp')}")
