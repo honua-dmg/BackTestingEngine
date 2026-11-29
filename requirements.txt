@@ -29,6 +29,7 @@ PyOpenGL-accelerate==3.1.9
 python-dotenv==1.1.0
 nest-asyncio==1.6.0
 tqdm==4.67.1
+psutil==7.0.0  # delta_main's single-instance lock (cross-platform pid check)
 
 # Notebooks
 ipykernel==6.29.5

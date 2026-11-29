@@ -1,6 +1,8 @@
 import logging
 import os
 import sys
+
+import psutil
 from config import r_live as r, STOCKS, EXCHANGE
 from StockAnalyser import Delta_analysis
 from live.ws_producer import start_producer
@@ -12,16 +14,6 @@ from live.signal_dashboard import start_dashboard
 LOCK = 'live:lock'
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists, owned by someone else
-    return True
-
-
 def _acquire_live_lock(r) -> None:
     """One delta_main per REDIS_LIVE_DB: a second one's flushdb wipes the first.
 
@@ -29,7 +21,8 @@ def _acquire_live_lock(r) -> None:
     next start. Must run before flushdb, which would delete it.
     """
     holder = r.get(LOCK)
-    if holder and int(holder) != os.getpid() and _pid_alive(int(holder)):
+    # psutil, not os.kill(pid, 0): on Windows that call terminates the process.
+    if holder and int(holder) != os.getpid() and psutil.pid_exists(int(holder)):
         sys.exit(f"[MAIN] delta_main pid {holder} already runs on this REDIS_LIVE_DB; "
                  f"stop it or start this one with a different REDIS_LIVE_DB")
 
