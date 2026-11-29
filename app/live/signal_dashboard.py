@@ -6,7 +6,7 @@ ack/resume needed for a print-only view) -- simplest thing that works.
 import logging
 import threading
 
-from config import r, EXCHANGE, STOCKS
+from config import r_live as r, EXCHANGE, STOCKS
 
 
 def _format_event(fields: dict) -> str:

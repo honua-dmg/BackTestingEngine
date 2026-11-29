@@ -1,5 +1,5 @@
 import logging
-from config import r, STOCKS, EXCHANGE
+from config import r_live as r, STOCKS, EXCHANGE
 from StockAnalyser import Delta_analysis
 from live.ws_producer import start_producer
 from live.delta_consumer import start_consumer
@@ -17,7 +17,7 @@ def run():
     stock = f"{EXCHANGE}:{STOCKS[0]}"
     logging.info(f"[MAIN] starting live delta analysis for {stock}")
 
-    r.flushall()
+    r.flushdb()  # only the live db; flushall also wiped db0 and r_alg
     r.set('end', 'false')
 
     instance = Delta_analysis()

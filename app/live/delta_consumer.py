@@ -1,7 +1,7 @@
 import json
 import threading
 import logging
-from config import r
+from config import r_live as r
 from StockAnalyser import Delta_analysis
 from live.mark_detector import MarkDetector
 

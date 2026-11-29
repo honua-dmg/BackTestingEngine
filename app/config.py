@@ -22,6 +22,16 @@ r_alg = redis.Redis(
     db=1,
     decode_responses=True
 )
+
+# Live pipeline (app/live/*) only. delta_main flushes this db on start, so it
+# must not share one with anything else; run concurrent instances on
+# different REDIS_LIVE_DB values or they wipe each other.
+r_live = redis.Redis(
+    host=os.getenv('REDIS_HOST', 'redis'),
+    port=int(os.getenv('REDIS_PORT', 6379)),
+    db=int(os.getenv('REDIS_LIVE_DB', 2)),
+    decode_responses=True
+)
 s3 = boto3.client(
     's3',
     region_name=os.getenv('DIGITALOCEAN_REGION'),
