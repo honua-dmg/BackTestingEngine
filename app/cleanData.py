@@ -35,7 +35,9 @@ class Algo1(CleanData):
         """
 
         delta_vol = int(message['volume_traded'])-self.last_traded_vol
-        if delta_vol ==0: return None
+        # <= not ==: volume_traded is cumulative per day, so a drop means a
+        # replayed/stale tick. Baseline stays at the high-water mark.
+        if delta_vol <= 0: return None
         self.last_traded_vol = int(message['volume_traded'])
         #figure out the type:
         buy_prices = np.array([np.float32(message[f'buy_price_{i}']) for i in range(1,6)])
