@@ -39,10 +39,9 @@ def _fake_ws_connect(messages):
 
 
 def _mock_redis(end_after_reads):
-    """r whose pipeline is itself (so xadd asserts see piped calls) and whose
-    'end' flag flips to 'true' after `end_after_reads` reads."""
+    """r whose 'end' flag flips to 'true' after `end_after_reads` reads
+    (one per outer loop pass, one per message)."""
     mock_r = MagicMock()
-    mock_r.pipeline.return_value = mock_r
     reads = [0]
 
     def fake_get(key):
@@ -108,7 +107,7 @@ def test_ticks_at_or_before_last_offset_are_rejected():
         [_msg('history', '1-0'), _msg('history', '10-0')],
         [_msg('history', '2-0'), _msg('history', '10-0'), _msg('live', '11-0')],
     ]
-    mock_r = _mock_redis(end_after_reads=6)
+    mock_r = _mock_redis(end_after_reads=7)
     with patch('live.ws_producer.websockets.connect', new=_fake_ws_sessions(sessions, subs)), \
          patch('live.ws_producer.r', mock_r):
         from live.ws_producer import _run_async_producer
@@ -131,30 +130,8 @@ def test_ticks_without_offset_still_pass_through():
     assert _pushed_offsets(mock_r) == ['5-0', None, None]
 
 
-def test_history_is_batched_live_flushes_immediately():
-    subs = []
-    history = [_msg('history', f'{i}-0') for i in range(1, 6)]
-    sessions = [history + [_msg('live', '6-0')]]
-    mock_r = _mock_redis(end_after_reads=99)
-    executes = []
-    mock_r.execute.side_effect = lambda: executes.append(mock_r.xadd.call_count)
-    with patch('live.ws_producer.websockets.connect', new=_fake_ws_sessions(sessions, subs)), \
-         patch('live.ws_producer.r', mock_r), \
-         patch('live.ws_producer.HISTORY_BATCH', 2), \
-         patch('live.ws_producer.asyncio.sleep', side_effect=SystemExit):
-        from live.ws_producer import _run_async_producer
-        try:
-            asyncio.run(_run_async_producer('NSE:RELIANCE'))
-        except SystemExit:
-            pass
-
-    # flushes after rows 2 and 4, then the live tick flushes rows 5+6 together
-    assert executes[:3] == [2, 4, 6]
-
-
 def test_producer_pushes_each_message_to_redis():
     mock_r = MagicMock()
-    mock_r.pipeline.return_value = mock_r
     # 'end' is read once by the outer loop, then once per message; it must stay
     # 'false' for those 3 reads and flip after, or the producer reconnects forever.
     reads = [0]
@@ -177,7 +154,6 @@ def test_producer_pushes_each_message_to_redis():
 
 def test_producer_stops_on_end_flag():
     mock_r = MagicMock()
-    mock_r.pipeline.return_value = mock_r
     call_count = [0]
 
     def fake_get(key):
