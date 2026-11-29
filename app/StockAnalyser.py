@@ -349,6 +349,20 @@ class Delta_analysis():
             else:
                 self.highLowMaxes[k].append([np.nan, np.nan])
 
+    def add_aggdf(self, prices, buy, sell):
+        """
+        Fold a stored volume profile (int price -> buy/sell volume) into the
+        aggregates without computing heatmap rows. Every CNDM row depends only
+        on the aggregates, so this is what past days contribute to later rows.
+        """
+        prices = np.asarray(prices, dtype=int)
+        if prices.size == 0:
+            return
+        self._ensure_price_bounds(prices.min())
+        self._ensure_price_bounds(prices.max())
+        np.add.at(self.aggdf_buy, prices - self.base_ltp, buy)
+        np.add.at(self.aggdf_sell, prices - self.base_ltp, sell)
+
     def parse(self, message):
         # Read by key, not by unpacking .values(): the cleaner's dict has grown
         # spread/bid/ask fields, and a positional unpack would raise ValueError
