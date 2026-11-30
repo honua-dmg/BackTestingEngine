@@ -4,7 +4,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import datetime as dt
 from unittest.mock import MagicMock
 
-from live.multiday import lookback_dates, MultiDayFeed
+import numpy as np
+
+import live.multiday as md
+from live.multiday import lookback_dates, MultiDayFeed, volume_profile
+from StockAnalyser import Delta_analysis
 
 # 2026-11-05 is a Thursday.
 THU = dt.date(2026, 11, 5)
@@ -14,27 +18,15 @@ def _all_days(_):
     return True
 
 
-def test_tuesday_lookback_runs_from_last_tuesday_to_yesterday():
-    assert lookback_dates(THU, "tuesday", _all_days) == ["2026-11-03", "2026-11-04"]
-
-
-def test_tuesday_lookback_on_a_tuesday_reaches_the_previous_week():
-    tue = dt.date(2026, 11, 10)
-    assert lookback_dates(tue, "tuesday", _all_days) == [
-        "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09",
-    ]
-
-
-def test_tuesday_lookback_skips_days_without_data():
-    holiday = {"2026-11-03"}
-    assert lookback_dates(THU, "tuesday", lambda d: d not in holiday) == ["2026-11-04"]
-
-
 def test_trading_day_lookback_skips_weekends_and_holidays():
     holiday = {"2026-11-03"}
     assert lookback_dates(THU, 5, lambda d: d not in holiday) == [
         "2026-10-28", "2026-10-29", "2026-10-30", "2026-11-02", "2026-11-04",
     ]
+
+
+def test_four_week_lookback_fits_in_the_calendar_window():
+    assert len(lookback_dates(THU, 20, _all_days)) == 20
 
 
 def test_feed_buffers_until_attached_then_replays_in_order():
@@ -43,14 +35,7 @@ def test_feed_buffers_until_attached_then_replays_in_order():
     feed.parse({"n": 2})
 
     inst = MagicMock()
-    inst.curr_time_idx = 7
-    feed.attach(inst, {"2026-11-04": 0}, "2026-11-05")
-
-    # today's start recorded and the cleaner reset before the replay
-    assert feed.day_starts == {"2026-11-04": 0, "2026-11-05": 7}
-    assert inst.cleaner.last_traded_vol == 0
-    assert inst.cleaner.last_ltp is None
-
+    feed.attach(inst)
     feed.parse({"n": 3})
     assert [c.args[0]["n"] for c in inst.parse.call_args_list] == [1, 2, 3]
 
@@ -63,15 +48,16 @@ def test_failed_feed_drops_ticks():
     assert feed._pending == []
 
 
-def test_wednesday_lookback_runs_from_last_wednesday_to_yesterday():
-    assert lookback_dates(THU, "wednesday", _all_days) == ["2026-11-04"]
+def test_each_lookback_folds_its_own_tail_of_history(monkeypatch):
+    folded = []
+    monkeypatch.setattr(md, "fold_days", lambda days: folded.append(list(days)) or len(days))
+    history = [f"d{i}" for i in range(7)]
+    out = md.fold_lookbacks(history, [2, 5, 10])
+    assert folded == [history[-2:], history[-5:], history]  # 10 > 7: all of it
+    assert list(out) == [md.lookback_label(n) for n in (2, 5, 10)]
 
 
-# --- aggdf seeding ---------------------------------------------------------
-import numpy as np
-from StockAnalyser import Delta_analysis
-from live.multiday import volume_profile, _start_new_day
-
+# --- aggdf folding ---------------------------------------------------------
 
 def _tick(vol, ltp, sell_side):
     # sell_side: book sits closer to the asks -> cleaner tags 's'
@@ -99,13 +85,14 @@ def test_folded_aggdf_gives_same_rows_as_replaying_the_past():
     days = [_day(1, start=500.0), _day(2, start=470.0), _day(3, start=530.0)]
 
     full = Delta_analysis()  # old way: replay every tick
-    starts = {}
-    for i, d in enumerate(days):
-        _start_new_day(full, starts, str(i))
+    for d in days:
+        today_start = full.curr_time_idx
+        full.cleaner.last_traded_vol = 0  # volume_traded is cumulative per day
+        full.cleaner.last_ltp = None
         for t in d:
             full.parse(t)
 
-    seeded = Delta_analysis()  # new way: fold the past, replay the last day
+    seeded = Delta_analysis()  # new way: fold the past, parse only today
     for d in days[:-1]:
         p = volume_profile(d)
         seeded.add_aggdf(p['ltp'], p['buy'], p['sell'])
@@ -114,9 +101,9 @@ def test_folded_aggdf_gives_same_rows_as_replaying_the_past():
 
     lo = max(full.base_ltp, seeded.base_ltp)
     hi = min(full.base_ltp + full.WIDTH, seeded.base_ltp + seeded.WIDTH) - 1
-    for a, b in zip(_rows_by_price(full, starts['2'], lo, hi), _rows_by_price(seeded, 0, lo, hi)):
+    for a, b in zip(_rows_by_price(full, today_start, lo, hi), _rows_by_price(seeded, 0, lo, hi)):
         assert np.array_equal(a, b, equal_nan=True)
-    assert seeded.curr_time_idx == len(days[-1])  # only the last day's rows
+    assert seeded.curr_time_idx == full.curr_time_idx - today_start  # only today's rows
     assert np.isclose(seeded.aggdf_buy.sum() + seeded.aggdf_sell.sum(),
                       full.aggdf_buy.sum() + full.aggdf_sell.sum())
 
@@ -129,3 +116,36 @@ def test_add_aggdf_grows_the_price_range_both_ways():
     assert inst.aggdf_buy[10 - inst.base_ltp] == 1.0
     assert inst.aggdf_sell[5000 - inst.base_ltp] == 4.0
     assert inst.lowHigh['buy'].shape[1] == inst.WIDTH == inst.aggdf_buy.size
+
+
+def test_float32_heatmap_matches_float64_signs(monkeypatch):
+    import StockAnalyser
+    days = [_day(4, n=300), _day(5, n=300, start=480.0)]
+
+    def run(dtype):
+        monkeypatch.setattr(StockAnalyser, "HEATMAP_DTYPE", dtype)
+        inst = Delta_analysis()
+        for d in days:
+            inst.cleaner.last_traded_vol = 0
+            for t in d:
+                inst.parse(t)
+        return inst
+
+    a, b = run(np.float64), run(np.float32)
+    assert b.lowHigh['buy'].dtype == np.float32
+    for m in ('lowHigh', 'highLow'):
+        for k in ('buy', 'sell'):
+            x, y = getattr(a, m)[k], getattr(b, m)[k]
+            assert np.array_equal(np.isnan(x), np.isnan(y))
+            assert np.array_equal(x >= 0, y >= 0)  # what the heatmap codes use
+            assert np.allclose(x, y, rtol=1e-5, atol=1e-4, equal_nan=True)
+
+
+def test_time_axis_grows_past_initial_height(monkeypatch):
+    import StockAnalyser
+    monkeypatch.setattr(StockAnalyser, "INITIAL_HEIGHT", 50)
+    inst = Delta_analysis()
+    for t in _day(6, n=120):
+        inst.parse(t)
+    assert inst.HEIGHT >= inst.curr_time_idx > 50
+    assert inst.lowHigh['buy'].dtype == np.float32  # np.pad keeps the dtype

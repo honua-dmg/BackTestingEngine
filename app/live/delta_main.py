@@ -47,10 +47,10 @@ def run():
     r.set('end', 'false')
 
     instance = Delta_analysis()
-    # Second instance: last few trading days + today, for the multi-day graph.
-    multiday, seed_thread = start_multiday(lookback='wednesday')
+    # Lookback instances: today on top of 1..4 weeks of folded history.
+    multiday, seed_thread = start_multiday()
     producer_thread = start_producer(stock)
-    consumer_thread = start_consumer(stock, instance, extras=[multiday])
+    consumer_thread = start_consumer(stock, instance, extras=list(multiday.values()))
     dashboard_thread = start_dashboard(stock)
 
     try:

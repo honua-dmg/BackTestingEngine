@@ -236,8 +236,12 @@ class Cumulative_Support():
 # because our new logic will dynamically grow them when needed.
 
 
-INITIAL_HEIGHT = 15000 
+# A NIFTY session is ~7.7k parsed ticks; _ensure_time_bounds grows by 5000 past this.
+INITIAL_HEIGHT = 8000
 INITIAL_WIDTH = 400
+# Heatmap cells only feed sign tests and plotted stats; float32 halves the
+# (rows x price width x 4) footprint, which dominates multi-week lookbacks.
+HEATMAP_DTYPE = np.float32
 
 class Delta_analysis():
     def __init__(self, volOrQty=True):
@@ -247,8 +251,9 @@ class Delta_analysis():
         self.WIDTH = INITIAL_WIDTH
         
         # Initialize with NaN to guarantee transparent backgrounds
-        self.highLow = {'buy': np.full((self.HEIGHT, self.WIDTH), np.nan), 'sell': np.full((self.HEIGHT, self.WIDTH), np.nan)}
-        self.lowHigh = {'buy': np.full((self.HEIGHT, self.WIDTH), np.nan), 'sell': np.full((self.HEIGHT, self.WIDTH), np.nan)}
+        shape = (self.HEIGHT, self.WIDTH)
+        self.highLow = {k: np.full(shape, np.nan, dtype=HEATMAP_DTYPE) for k in ('buy', 'sell')}
+        self.lowHigh = {k: np.full(shape, np.nan, dtype=HEATMAP_DTYPE) for k in ('buy', 'sell')}
         
         self.aggdf_buy = np.zeros(self.WIDTH)
         self.aggdf_sell = np.zeros(self.WIDTH)

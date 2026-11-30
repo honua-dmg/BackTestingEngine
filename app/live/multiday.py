@@ -1,19 +1,18 @@
 """
-Multi-day Delta_analysis instance for the live pipeline.
+Lookback Delta_analysis instances for the live pipeline and the notebook.
 
-A second instance that keeps accumulating today's live ticks on top of the
-last few trading days. It sits next to the daily instance and gets its own
-combined graph, so today's flow can be read against the week's.
+Each lookback is an instance that parses today's ticks on top of the last N
+trading days, so today's heatmap can be read against 1..4 weeks of history.
+(Today-only is the daily instance itself.)
 
 Every heatmap row depends only on the running aggregates (volume per price),
-so a past day's whole influence is its final aggdf. Older days are folded in
-as stored aggdfs (no rows computed); only the last REPLAY_DAYS past days are
-replayed tick by tick, so the graph shows yesterday + today.
+so a past day's whole influence is its final aggdf. History is folded in as
+stored per-day aggdfs; no past rows are computed, only today's.
 
-Seeding can still take a while (S3 download, one replayed day), so it runs in
-a background thread. Live ticks that arrive in the meantime are buffered and
-replayed once the history is in, so the daily graph starts immediately and the
-multi-day instance still sees every tick in order.
+Folding can still take a while the first time (S3 download per uncached day),
+so live it runs in a background thread. Live ticks that arrive in the meantime
+are buffered and replayed once the history is in, so the daily graph starts
+immediately and every lookback instance still sees every tick in order.
 """
 import datetime as dt
 import logging
@@ -26,34 +25,23 @@ from cleanData import Algo1
 from config import EXCHANGE, FILEPATH, STOCKS
 from StockAnalyser import Delta_analysis
 
-# How far back the multi-day instance reaches:
-#   "tuesday"/"wednesday" -> from the most recent such day before today (weekly expiry)
-#   an int N              -> the last N trading days before today
-LOOKBACK = "tuesday"
-
-# Past days replayed tick by tick (their heatmap rows show). Earlier days only
-# contribute their aggdf. 0 = today's rows only.
-REPLAY_DAYS = 1
+# Trading days of history behind each lookback window (5 = one week).
+LOOKBACKS = [5, 10, 15, 20]
 
 # Give up looking for trading days further back than this many calendar days.
-MAX_CALENDAR_LOOKBACK = 30
-
-WEEKDAYS = {"tuesday": 1, "wednesday": 2}  # date.weekday()
+MAX_CALENDAR_LOOKBACK = 45
 
 
-def lookback_dates(today, lookback, has_data):
+def lookback_label(n):
+    return f"Today + {n} trading days"
+
+
+def lookback_dates(today, n, has_data):
     """
-    Past trading dates to seed from, oldest first, today excluded (today comes
-    from the live feed). A trading day is a weekday has_data(date_str) accepts,
-    so exchange holidays drop out without a calendar.
+    The last n trading dates before today, oldest first (today comes from the
+    live feed). A trading day is a weekday has_data(date_str) accepts, so
+    exchange holidays drop out without a calendar.
     """
-    if lookback in WEEKDAYS:
-        back = (today.weekday() - WEEKDAYS[lookback]) % 7 or 7
-        candidates = [today - dt.timedelta(days=i) for i in range(back, 0, -1)]
-        return [d.isoformat() for d in candidates
-                if d.weekday() < 5 and has_data(d.isoformat())]
-
-    n = int(lookback)
     picked = []
     for i in range(1, MAX_CALENDAR_LOOKBACK + 1):
         if len(picked) >= n:
@@ -107,23 +95,38 @@ def day_profile(date_str):
     return prof
 
 
-def _start_new_day(instance, day_starts, date_str):
-    # volume_traded is cumulative per day, so the cleaner's baseline resets at
-    # every day boundary (same as the notebook's multi-day loop).
-    instance.cleaner.last_traded_vol = 0
-    instance.cleaner.last_ltp = None
-    day_starts[date_str] = instance.curr_time_idx
+def fold_days(dates):
+    """Fresh instance holding every date's volume, with no heatmap rows yet."""
+    instance = Delta_analysis()
+    profs = [p for p in map(day_profile, dates) if not p.empty]
+    if not profs:
+        return instance
+    # One add_aggdf over all days, not one per day: each call that widens the
+    # price range re-pads (copies) all four heatmap arrays. Per-day calls on a
+    # trending 4-week window did ~9 pads per instance and doubled peak memory.
+    prof = pd.concat(profs, ignore_index=True)
+    instance.add_aggdf(prof['ltp'], prof['buy'], prof['sell'])
+    return instance
+
+
+def fold_lookbacks(history, lookbacks=LOOKBACKS):
+    """{label: instance folded from the last n history dates} per lookback."""
+    out = {}
+    for n in lookbacks:
+        days = history[max(len(history) - n, 0):]
+        out[lookback_label(n)] = fold_days(days)
+        logging.info(f"[MULTIDAY] {lookback_label(n)}: folded {days[:1]}..{days[-1:]}")
+    return out
 
 
 class MultiDayFeed:
     """
-    Wraps the multi-day instance for the consumer. parse() buffers until
-    attach() hands over the seeded instance, then forwards straight through.
+    Wraps one lookback instance for the consumer. parse() buffers until
+    attach() hands over the folded instance, then forwards straight through.
     """
 
     def __init__(self):
         self.instance = None
-        self.day_starts = {}
         self.failed = False
         self._pending = []
         self._lock = threading.Lock()
@@ -138,14 +141,12 @@ class MultiDayFeed:
             elif not self.failed:
                 self._pending.append(tick)
 
-    def attach(self, instance, day_starts, today_str):
-        """Mark today's start, replay the buffered live ticks, go live."""
+    def attach(self, instance):
+        """Replay the buffered live ticks, go live."""
         with self._lock:
-            _start_new_day(instance, day_starts, today_str)
             for tick in self._pending:
                 instance.parse(tick)
             self._pending.clear()
-            self.day_starts = day_starts
             self.instance = instance
 
     def fail(self):
@@ -154,53 +155,25 @@ class MultiDayFeed:
             self._pending.clear()
 
 
-def seed_instance(dates, replay_last=REPLAY_DAYS):
-    """
-    Fresh instance holding every date's volume, plus where each replayed day
-    starts. The last replay_last dates are parsed tick by tick (heatmap rows);
-    the ones before only add their stored aggdf.
-    """
-    split = max(len(dates) - replay_last, 0)
-    instance = Delta_analysis()
-    for date_str in dates[:split]:
-        prof = day_profile(date_str)
-        instance.add_aggdf(prof['ltp'], prof['buy'], prof['sell'])
-        logging.info(f"[MULTIDAY] folded {date_str}: {len(prof)} price levels")
-
-    from backtest.export_mark_stats import download_file
-    from backtest.simulator import get_all_tick_data
-
-    day_starts = {}
-    for date_str in dates[split:]:
-        download_file(date_str)
-        df = get_all_tick_data(date_str)
-        if df is None or df.empty:
-            continue
-        _start_new_day(instance, day_starts, date_str)
-        for _, row in df.iterrows():
-            instance.parse(row.to_dict())
-        logging.info(f"[MULTIDAY] replayed {date_str}: {instance.curr_time_idx} ticks total")
-    return instance, day_starts
-
-
-def _seed_worker(feed, lookback, today):
+def _seed_worker(feeds, lookbacks, today):
     try:
         from backtest.export_mark_stats import s3_key_exists
-        dates = lookback_dates(today, lookback, s3_key_exists)
-        logging.info(f"[MULTIDAY] seeding from {dates}")
-        instance, day_starts = seed_instance(dates)
-        feed.attach(instance, day_starts, today.isoformat())
-        logging.info(f"[MULTIDAY] live with {len(day_starts)} days, {instance.curr_time_idx} ticks")
+        history = lookback_dates(today, max(lookbacks), s3_key_exists)
+        logging.info(f"[MULTIDAY] history {history}")
+        for label, instance in fold_lookbacks(history, lookbacks).items():
+            feeds[label].attach(instance)
+        logging.info(f"[MULTIDAY] live: {list(feeds)}")
     except Exception:
-        logging.exception("[MULTIDAY] seeding failed; multi-day graph disabled")
-        feed.fail()
+        logging.exception("[MULTIDAY] seeding failed; lookback graphs disabled")
+        for feed in feeds.values():
+            feed.fail()
 
 
-def start_multiday(lookback=LOOKBACK, today=None):
-    """Return a MultiDayFeed and the thread seeding it."""
-    feed = MultiDayFeed()
+def start_multiday(lookbacks=LOOKBACKS, today=None):
+    """Return {label: MultiDayFeed} and the thread folding their history."""
+    feeds = {lookback_label(n): MultiDayFeed() for n in lookbacks}
     today = today or dt.date.today()
-    t = threading.Thread(target=_seed_worker, args=(feed, lookback, today),
+    t = threading.Thread(target=_seed_worker, args=(feeds, lookbacks, today),
                          name="MultiDaySeed", daemon=True)
     t.start()
-    return feed, t
+    return feeds, t

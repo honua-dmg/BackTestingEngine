@@ -11,10 +11,6 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 QRectF = QtCore.QRectF
 
-# A "drop" is a tick-to-tick fall in the count>0 of more than this many cells.
-COUNT_DROP_THRESHOLD = 10
-# A "spike" is |d1 of max| exceeding this many points (cross markers).
-SPIKE_THRESHOLD = 5.0
 # Trailing window (in ticks) for the rolling mode of the bias ribbon.
 BIAS_WINDOW = 200
 # |bias| in pos% points at which the ribbon reaches full opacity. Deliberately
@@ -22,17 +18,12 @@ BIAS_WINDOW = 200
 BIAS_ALPHA_SCALE = 5.0
 # Height in pixels of the bias ribbon strip under the combined plot.
 RIBBON_HEIGHT_PX = 34
-# Refresh interval of the multi-day graph. Slower than the daily one: each frame
-# recomputes days of history on the Qt thread, which would stall the daily graph.
+# Height in pixels of the per-tick volume bars under the ribbon.
+VOLUME_HEIGHT_PX = 110
+# Refresh interval of the lookback window. Slower than the daily one: a wide
+# lookback redraws ~4k price levels per tick on the Qt thread, which would
+# otherwise stall the daily graph.
 MULTIDAY_REFRESH_MS = 2000
-
-# One colour per signal: buys green shades, sells red shades.
-SPIKE_COLORS = [
-    (  0, 150,   0),   # hl_buy  - dark green
-    (100, 220, 100),   # lh_buy  - light green
-    (150,   0,   0),   # hl_sell - dark red
-    (240, 100, 100),   # lh_sell - light red
-]
 
 # (label, arr_key, side, heatmap_bit_code)
 COMPONENT_SPECS = [
@@ -70,12 +61,6 @@ def _make_component_map(arr, true_code):
     out[valid] = np.where(arr[valid] >= 0, true_code, 0).astype(np.uint8)
     out[~valid] = 16
     return out
-
-
-def _first_order_diff(series):
-    """Difference between the current and immediate previous value."""
-    series = np.asarray(series, dtype=float)
-    return np.diff(series, prepend=np.nan)
 
 
 def _pos_pct(arr, window=None):
@@ -276,6 +261,18 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
     img_bias = pg.ImageItem()
     p_ribbon.addItem(img_bias)
 
+    # Per-tick traded volume from ltpdf: buy green, sell red. A tick is one or
+    # the other, so the two step curves never overlap.
+    p_volume = win_combined.addPlot(row=2, col=0)
+    p_volume.setMaximumHeight(VOLUME_HEIGHT_PX)
+    p_volume.setXLink(p_combined)
+    p_volume.setLabel("left", "Vol")
+    p_volume.showGrid(x=True, y=True, alpha=0.15)
+    vol_buy = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
+                            brush=pg.mkBrush(0, 150, 0, 200))
+    vol_sell = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
+                             brush=pg.mkBrush(200, 0, 0, 200))
+
     comp_plots, comp_imgs, comp_ltps = [], [], []
     stat_plots, signal_plots = [], []
     min_lines, max_lines = [], []
@@ -285,29 +282,6 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
         comp_plots, comp_imgs, comp_ltps, stat_plots, signal_plots, min_lines, max_lines, \
             bias_line, skew_buy_line, skew_sell_line, skew_legend = _build_detail_windows(
                 win_components, win_stats, win_pct, p_combined)
-
-    # Spike markers on the combined ("main") graph: one colour per signal,
-    # with a legend mapping colour -> signal.
-    legend = p_combined.addLegend(offset=(10, 10))
-    drop_scatters, max_scatters = [], []
-    for (label, *_), color in zip(COMPONENT_SPECS, SPIKE_COLORS):
-        sc = pg.ScatterPlotItem(
-            size=12, symbol='o',
-            brush=pg.mkBrush(*color),
-            pen=pg.mkPen(color=(0, 0, 0, 150), width=0.5),
-        )
-        p_combined.addItem(sc)
-        legend.addItem(sc, f"{label} drop (>{COUNT_DROP_THRESHOLD:g})")
-        drop_scatters.append(sc)
-
-        xc = pg.ScatterPlotItem(
-            size=14, symbol='x',
-            pen=pg.mkPen(color=color, width=2),
-            brush=pg.mkBrush(*color),
-        )
-        p_combined.addItem(xc)
-        legend.addItem(xc, f"{label} spike (|d1|>{SPIKE_THRESHOLD:g})")
-        max_scatters.append(xc)
 
     for w in windows:
         w.show()
@@ -329,8 +303,6 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
         "signal_plots": signal_plots,
         "min_lines": min_lines,
         "max_lines": max_lines,
-        "drop_scatters": drop_scatters,
-        "max_scatters": max_scatters,
         "signal_visible": signal_visible,
         "img_bias": img_bias,
         "p_ribbon": p_ribbon,
@@ -339,7 +311,8 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
         "skew_buy_line": skew_buy_line,
         "skew_sell_line": skew_sell_line,
         "skew_legend": skew_legend,
-        "day_lines": {},
+        "vol_buy": vol_buy,
+        "vol_sell": vol_sell,
     }
 
     if not combined_only:
@@ -491,41 +464,26 @@ def render(instance, w):
 
     ltp_vals  = instance.ltpdf[:rows_used, 0].astype(float)
     valid_ltp = np.isfinite(ltp_vals) & (ltp_vals != 0)
-    x_ltp = np.arange(rows_used, dtype=float)[valid_ltp]
+    row_x = np.arange(rows_used, dtype=float)
+    x_ltp = row_x[valid_ltp]
     y_ltp = ltp_vals[valid_ltp]
     w["ltp_line_combined"].setData(x_ltp, y_ltp)
     w["p_combined"].setYRange(min_ltp, max_ltp, padding=0)
 
+    # Tick i spans [i, i+1], matching the heatmap's rect.
+    edges = np.arange(rows_used + 1, dtype=float)
+    w["vol_buy"].setData(edges, instance.ltpdf[:rows_used, 1].astype(float))
+    w["vol_sell"].setData(edges, instance.ltpdf[:rows_used, 2].astype(float))
+
     arrays = [hl_buy, lh_buy, hl_sell, lh_sell]
-    codes  = [8, 4, 2, 1]
-    row_x = np.arange(rows_used, dtype=float)
-    detail = not w["combined_only"]
+    if not w["combined_only"]:
+        # No float64 copies of the slices: on a 4-week lookback that's ~1 GB per frame.
+        for i, (arr, code) in enumerate(zip(arrays, [8, 4, 2, 1])):
+            _render_component(w, i, arr, code, rect, x_ltp, y_ltp, row_x, min_idx, instance.base_ltp)
 
-    for i, (arr, code) in enumerate(zip(arrays, codes)):
-        arr_f = arr.astype(float)
-        if detail:
-            _render_component(w, i, arr_f, code, rect, x_ltp, y_ltp, row_x, min_idx, instance.base_ltp)
-
-        has_data = ~np.all(np.isnan(arr_f), axis=1)
-        row_max = np.full(arr_f.shape[0], np.nan)
-        if has_data.any():
-            row_max[has_data] = np.nanmax(arr_f[has_data], axis=1)
-
-        # Mark ticks where count>0 suddenly drops by more than the
-        # threshold on the combined LTP graph, colour-coded per signal.
-        cnt = (arr_f > 0).sum(axis=1).astype(float)
-        d_cnt = _first_order_diff(cnt)
-        drop_idx = np.nonzero((d_cnt < -COUNT_DROP_THRESHOLD) & valid_ltp)[0]
-        w["drop_scatters"][i].setData(drop_idx.astype(float), ltp_vals[drop_idx])
-
-        sig_x = _first_order_diff(row_max)
-        spike_idx = np.nonzero((np.abs(sig_x) > SPIKE_THRESHOLD) & valid_ltp)[0]
-        w["max_scatters"][i].setData(spike_idx.astype(float), ltp_vals[spike_idx])
 
     # Cumulative pos% differentials. arrays order is hl_buy, lh_buy, hl_sell, lh_sell.
-    pct_hl_buy, pct_lh_buy, pct_hl_sell, pct_lh_sell = (
-        _pos_pct(a.astype(float)) for a in arrays
-    )
+    pct_hl_buy, pct_lh_buy, pct_hl_sell, pct_lh_sell = (_pos_pct(a) for a in arrays)
     bias = (pct_hl_buy + pct_lh_buy) - (pct_hl_sell + pct_lh_sell)
     skew_buy  = pct_hl_buy  - pct_lh_buy
     skew_sell = pct_hl_sell - pct_lh_sell
@@ -539,7 +497,7 @@ def render(instance, w):
 
     # Ribbon along the bottom of the price plot: sign and strength of the bias.
     if w["bias_rolling"][0]:
-        roll = [_pos_pct(a.astype(float), window=BIAS_WINDOW) for a in arrays]
+        roll = [_pos_pct(a, window=BIAS_WINDOW) for a in arrays]
         ribbon_bias = (roll[0] + roll[1]) - (roll[2] + roll[3])
     else:
         ribbon_bias = bias
@@ -547,27 +505,13 @@ def render(instance, w):
     w["img_bias"].setRect(QRectF(0, 0, rows_used, 1))
 
 
-def sync_day_lines(w, day_starts):
-    """Dashed vertical line, labelled with the date, where each day starts."""
-    for date_str, idx in day_starts.items():
-        if date_str in w["day_lines"]:
-            continue
-        line = pg.InfiniteLine(
-            pos=float(idx), angle=90, movable=False,
-            pen=pg.mkPen(color=(80, 80, 80), width=1, style=QtCore.Qt.PenStyle.DashLine),
-            label=date_str, labelOpts={"position": 0.04, "color": (60, 60, 60)},
-        )
-        w["p_combined"].addItem(line)
-        w["day_lines"][date_str] = line
-
-
 def delta_graph(instance, multiday=None):
     """
     Launch the live 4-window PyQtGraph visualization.
     Blocks on app.exec() — must be called from the main thread.
 
-    multiday: a live.multiday.MultiDayFeed. Its combined graph opens as its own
-    window once the history has finished loading.
+    multiday: {label: live.multiday.MultiDayFeed}. Opens one more combined
+    window with a dropdown picking which lookback (or today) it draws.
     """
     while instance.curr_time_idx == 0:
         time.sleep(0.05)
@@ -577,43 +521,67 @@ def delta_graph(instance, multiday=None):
     timer.timeout.connect(lambda: render(instance, w))
     timer.start(50)
 
-    if multiday is not None:
-        # Keep the scene and its timer referenced, or Qt drops them.
-        w["multiday"] = _attach_multiday(multiday, w["bias_rolling"])
+    if multiday:
+        variants = {"Today only": lambda: instance}
+        # A feed's instance is None until its history is folded in.
+        variants.update({label: (lambda f=feed: f.instance) for label, feed in multiday.items()})
+        vw = variant_window(variants, w["bias_rolling"])
+        vtimer = pg.QtCore.QTimer()
+        vtimer.timeout.connect(vw["draw"])
+        vtimer.start(MULTIDAY_REFRESH_MS)
+        vw["timer"] = vtimer
+        w["multiday"] = vw  # keep the scene and its timer referenced, or Qt drops them
 
     w["app"].exec()
 
 
-def _attach_multiday(feed, bias_rolling):
-    """Poll until the feed is seeded, then build and drive its combined window."""
-    state = {"w": None}
-    timer = pg.QtCore.QTimer()
+def variant_window(variants, bias_rolling, title="Lookback"):
+    """
+    One combined window plus a dropdown choosing which instance it draws, so
+    only one variant pays the render cost at a time. variants: {label: callable
+    returning the instance, or None while it is still loading}. Defaults to the
+    second entry (the first lookback), since the daily scene already shows today.
+    """
+    w = build_windows(combined_only=True, title=title, bias_rolling=bias_rolling)
+    combo = QtWidgets.QComboBox()
+    combo.addItems(list(variants))
+    combo.setCurrentIndex(min(1, len(variants) - 1))
 
-    def _tick():
-        if feed.failed:
-            timer.stop()
+    def draw():
+        label = combo.currentText()
+        inst = variants[label]()
+        if inst is None or inst.curr_time_idx == 0:
+            w["p_combined"].setTitle(f"{label} (loading history...)")
             return
-        if feed.instance is None or feed.instance.curr_time_idx == 0:
-            return
-        if state["w"] is None:
-            # Shares the daily scene's rolling/cumulative bias toggle.
-            state["w"] = build_windows(combined_only=True, title="Multi-day Combined",
-                                       bias_rolling=bias_rolling)
-            timer.setInterval(MULTIDAY_REFRESH_MS)
-        sync_day_lines(state["w"], feed.day_starts)
-        render(feed.instance, state["w"])
+        w["p_combined"].setTitle(f"{label} State (0..15)")
+        render(inst, w)
 
-    timer.timeout.connect(_tick)
-    timer.start(500)
-    state["timer"] = timer
-    return state
+    combo.currentTextChanged.connect(lambda _: draw())
+
+    # Dropdown sits above the graph in one top-level window.
+    box = QtWidgets.QWidget()
+    box.setWindowTitle(title)
+    layout = QtWidgets.QVBoxLayout(box)
+    layout.addWidget(combo)
+    layout.addWidget(w["windows"][0])
+    box.resize(1400, 800)
+    box.show()
+
+    w.update(combo=combo, box=box, draw=draw)
+    draw()
+    return w
 
 
-def show_static(instance):
+def show_static(instance, others=None):
     """
     Render an already-parsed instance once and block on the Qt loop.
-    Same scene as the live graph; no polling.
+    Same scene as the live graph; no polling. others: {label: instance} shown
+    in one more combined window with a dropdown (the notebook's lookbacks).
     """
     w = build_windows(sync_ranges=True)
     render(instance, w)
+    if others:
+        variants = {"Today only": lambda: instance}
+        variants.update({label: (lambda i=inst: i) for label, inst in others.items()})
+        w["others"] = variant_window(variants, w["bias_rolling"])
     w["app"].exec()

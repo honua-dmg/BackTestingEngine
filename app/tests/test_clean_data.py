@@ -28,6 +28,6 @@ def test_volume_going_backwards_is_dropped_not_counted():
 def test_new_day_reset_still_accepts_low_volume():
     c = Algo1()
     c.transform(_tick(5000))
-    c.last_traded_vol = 0  # what multiday._start_new_day does
+    c.last_traded_vol = 0  # what a new trading day needs (volume_traded is cumulative per day)
     c.last_ltp = None
     assert c.transform(_tick(10))['delta'] == 10
