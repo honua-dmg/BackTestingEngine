@@ -11,14 +11,7 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 QRectF = QtCore.QRectF
 
-# Trailing window (in ticks) for the rolling mode of the bias ribbon.
-BIAS_WINDOW = 200
-# |bias| in pos% points at which the ribbon reaches full opacity. Deliberately
-# small: cumulative bias on real data sits within a few points of zero.
-BIAS_ALPHA_SCALE = 5.0
-# Height in pixels of the bias ribbon strip under the combined plot.
-RIBBON_HEIGHT_PX = 34
-# Height in pixels of the per-tick volume bars under the ribbon.
+# Height in pixels of the per-tick volume bars under the combined plot.
 VOLUME_HEIGHT_PX = 110
 # Refresh interval of the lookback window. Slower than the daily one: a wide
 # lookback redraws ~4k price levels per tick on the Qt thread, which would
@@ -55,61 +48,23 @@ def _fit_rows(img):
     return img[::k] if k > 1 else img
 
 
+def _fast(curve):
+    """
+    Draw a day-long line at screen resolution: auto downsampling keeps each
+    pixel column's min and max ('peak', so spikes survive) instead of all ~8k
+    points, and clip-to-view skips points outside the visible x range.
+    """
+    curve.setDownsampling(auto=True, method='peak')
+    curve.setClipToView(True)
+    return curve
+
+
 def _make_component_map(arr, true_code):
     out = np.zeros_like(arr, dtype=np.uint8)
     valid = ~np.isnan(arr)
     out[valid] = np.where(arr[valid] >= 0, true_code, 0).astype(np.uint8)
     out[~valid] = 16
     return out
-
-
-def _pos_pct(arr, window=None):
-    """
-    Per-row % of valid cells that are >=0. window=None accumulates from tick 0
-    (matching the *_pos% fields in mark stats); an int window counts only the
-    last `window` ticks, so the result tracks regime changes instead of
-    flattening out as the session grows.
-    """
-    return _pct_from_counts(*_row_counts(arr), window=window)
-
-
-def _row_counts(arr):
-    """Per-row (valid cells, cells >= 0)."""
-    valid = ~np.isnan(arr)
-    return valid.sum(axis=1).astype(float), (valid & (arr >= 0)).sum(axis=1).astype(float)
-
-
-def _pct_from_counts(n_valid, n_pos, window=None):
-    # ponytail: same math as backtest.export_mark_stats.cumulative_pos_neg_pct,
-    # duplicated because importing that module pulls in config/S3 credentials.
-    cum_valid = np.cumsum(n_valid)
-    cum_pos = np.cumsum(n_pos)
-    if window:
-        # Subtract the prefix that has fallen out of the trailing window.
-        pad = np.zeros(window)
-        cum_valid = cum_valid - np.concatenate([pad, cum_valid])[:cum_valid.size]
-        cum_pos = cum_pos - np.concatenate([pad, cum_pos])[:cum_pos.size]
-    pct = np.full(cum_valid.shape, np.nan)
-    has_data = cum_valid > 0
-    pct[has_data] = 100.0 * cum_pos[has_data] / cum_valid[has_data]
-    return pct
-
-
-def _bias_ribbon_rgba(bias):
-    """
-    (N,2,4) image for the bias ribbon: red where buy-vs-sell pos% bias is
-    negative, green where positive, alpha scaled by magnitude. NaN -> clear.
-
-    The image is two identical rows deep because pyqtgraph (0.13.7) silently
-    draws nothing for an ImageItem one row tall, whatever rect it is given.
-    """
-    rgba = np.zeros((bias.size, 1, 4), dtype=np.ubyte)
-    fin = np.isfinite(bias)
-    rgba[fin & (bias < 0), 0, :3] = (200, 0, 0)
-    rgba[fin & (bias >= 0), 0, :3] = (0, 150, 0)
-    strength = np.clip(np.abs(np.nan_to_num(bias)) / BIAS_ALPHA_SCALE, 0.0, 1.0)
-    rgba[fin, 0, 3] = (160 + 95 * strength[fin]).astype(np.ubyte)
-    return np.repeat(rgba, 2, axis=1)
 
 
 def _active_bounds_series(arr, min_idx, base_ltp):
@@ -153,10 +108,9 @@ FULL_LUT = np.zeros((256, 4), dtype=np.ubyte)
 FULL_LUT[:17] = BASE_LUT
 
 
-def _build_detail_windows(win_components, win_stats, win_pct, p_combined):
-    """Component, stats and pos% windows: everything but the combined plot."""
+def _build_detail_windows(win_components):
+    """The four component heatmaps: everything but the combined plot."""
     comp_plots, comp_imgs, comp_ltps = [], [], []
-    stat_plots, signal_plots = [], []
     min_lines, max_lines = [], []
 
     for i, (label, arr_key, side, code) in enumerate(COMPONENT_SPECS):
@@ -169,68 +123,31 @@ def _build_detail_windows(win_components, win_stats, win_pct, p_combined):
         img = pg.ImageItem()
         img.setLookupTable(FULL_LUT)
         p.addItem(img)
-        ltp_c = p.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2))
+        ltp_c = _fast(p.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2)))
         comp_plots.append(p)
         comp_imgs.append(img)
         comp_ltps.append(ltp_c)
 
         # Min/max active LH/HL boundary lines (previously notebook-only).
-        min_lines.append(p.plot([], [], pen=pg.mkPen(color=(128, 0, 128), width=4.0), name="Min LH/HL"))
-        max_lines.append(p.plot([], [], pen=pg.mkPen(color=(0, 0, 0), width=4.0), name="Max LH/HL"))
+        min_lines.append(_fast(p.plot([], [], pen=pg.mkPen(color=(128, 0, 128), width=4.0), name="Min LH/HL")))
+        max_lines.append(_fast(p.plot([], [], pen=pg.mkPen(color=(0, 0, 0), width=4.0), name="Max LH/HL")))
 
-        sp = win_stats.addPlot(row=row * 2, col=col, title=f"{label} Max/Mean/Min")
-        sp.showGrid(x=True, y=True, alpha=0.15)
-        sp.setLabel("left", "Value")
-        sp.setLabel("bottom", "Tick Index")
-        sp_max   = sp.plot([], [], pen=pg.mkPen(color=(0, 0, 255),  width=2), name="Max")
-        sp_mean  = sp.plot([], [], pen=pg.mkPen(color=(0, 200, 0),   width=2), name="Mean")
-        sp_min   = sp.plot([], [], pen=pg.mkPen(color=(255, 200, 0), width=2), name="Min")
-        stat_plots.append((sp, sp_max, sp_mean, sp_min))
-
-        sp_cnt = win_stats.addPlot(row=row * 2 + 1, col=col, title=f"{label} Cnt>0")
-        sp_cnt.showGrid(x=True, y=True, alpha=0.15)
-        sp_cnt.setLabel("left", "Count")
-        sp_cnt.setLabel("bottom", "Tick Index")
-        sp_cnt.setXLink(sp)
-        cnt_line = sp_cnt.plot([], [], pen=pg.mkPen(color=(200, 0, 200), width=2), name="Cnt>0")
-        signal_plots.append((sp_cnt, cnt_line))
-
-    # Cumulative pos% differentials: buy-vs-sell bias, and HL-vs-LH skew per side.
-    p_bias = win_pct.addPlot(row=0, col=0, title="(hl_buy+lh_buy) - (hl_sell+lh_sell) pos%")
-    p_bias.showGrid(x=True, y=True, alpha=0.15)
-    p_bias.setLabel("left", "pos% diff")
-    p_bias.setLabel("bottom", "Tick Index")
-    p_bias.setXLink(p_combined)
-    p_bias.addLine(y=0, pen=pg.mkPen(color=(150, 150, 150), width=1, style=QtCore.Qt.PenStyle.DashLine))
-    bias_line = p_bias.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2), name="buy - sell")
-
-    p_skew = win_pct.addPlot(row=1, col=0, title="hl - lh pos% (per side)")
-    p_skew.showGrid(x=True, y=True, alpha=0.15)
-    p_skew.setLabel("left", "pos% diff")
-    p_skew.setLabel("bottom", "Tick Index")
-    p_skew.setXLink(p_bias)
-    p_skew.addLine(y=0, pen=pg.mkPen(color=(150, 150, 150), width=1, style=QtCore.Qt.PenStyle.DashLine))
-    skew_legend = p_skew.addLegend(offset=(10, 10))
-    skew_buy_line  = p_skew.plot([], [], pen=pg.mkPen(color=(0, 150, 0), width=2), name="hl_buy - lh_buy")
-    skew_sell_line = p_skew.plot([], [], pen=pg.mkPen(color=(150, 0, 0), width=2), name="hl_sell - lh_sell")
 
     master = comp_plots[0]
     for p in comp_plots[1:]:
         p.setXLink(master)
         p.setYLink(master)
 
-    return (comp_plots, comp_imgs, comp_ltps, stat_plots, signal_plots, min_lines, max_lines,
-            bias_line, skew_buy_line, skew_sell_line, skew_legend)
+    return comp_plots, comp_imgs, comp_ltps, min_lines, max_lines
 
 
-def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias_rolling=None):
+def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
     """
-    Build the four-window Qt scene and return handles to everything render()
+    Build the two-window Qt scene and return handles to everything render()
     writes into. sync_ranges links pan/zoom across all windows (the notebook's
     behaviour); the live graph leaves it off and only links the component plots.
 
-    combined_only builds just the combined window (the multi-day graph).
-    bias_rolling lets a scene share another scene's rolling/cumulative toggle.
+    combined_only builds just the combined window (the lookback graph).
     """
     app = pg.mkQApp("Delta Analysis")
 
@@ -238,9 +155,7 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
     windows = [win_combined]
     if not combined_only:
         win_components = pg.GraphicsLayoutWidget(title="Components")
-        win_stats      = pg.GraphicsLayoutWidget(title="Stats")
-        win_pct        = pg.GraphicsLayoutWidget(title="Pos%")
-        windows += [win_components, win_stats, win_pct]
+        windows.append(win_components)
     for w in windows:
         w.setBackground("white")
 
@@ -252,27 +167,11 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
     img_combined = pg.ImageItem()
     img_combined.setLookupTable(FULL_LUT)
     p_combined.addItem(img_combined)
-    ltp_line_combined = p_combined.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2))
-
-    # Buy-vs-sell pos% bias, as its own strip under the price plot. It lives in
-    # a separate plot rather than overlaid on p_combined because the heatmap is
-    # itself red/green, leaving an overlaid ribbon nothing to contrast against.
-    p_ribbon = win_combined.addPlot(row=1, col=0)
-    p_ribbon.setMaximumHeight(RIBBON_HEIGHT_PX)
-    p_ribbon.setXLink(p_combined)
-    p_ribbon.setMouseEnabled(x=True, y=False)
-    p_ribbon.hideAxis("left")
-    # Both axes off: the strip is 100% ribbon, and p_combined already carries
-    # the tick scale it is x-linked to.
-    p_ribbon.hideAxis("bottom")
-    p_ribbon.setYRange(0, 1, padding=0)
-    p_ribbon.getViewBox().setBackgroundColor("w")
-    img_bias = pg.ImageItem()
-    p_ribbon.addItem(img_bias)
+    ltp_line_combined = _fast(p_combined.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2)))
 
     # Per-tick traded volume from ltpdf: buy green, sell red. A tick is one or
     # the other, so the two step curves never overlap.
-    p_volume = win_combined.addPlot(row=2, col=0)
+    p_volume = win_combined.addPlot(row=1, col=0)
     p_volume.setMaximumHeight(VOLUME_HEIGHT_PX)
     p_volume.setXLink(p_combined)
     p_volume.setLabel("left", "Vol")
@@ -282,21 +181,12 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
     vol_sell = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
                              brush=pg.mkBrush(200, 0, 0, 200))
 
-    comp_plots, comp_imgs, comp_ltps = [], [], []
-    stat_plots, signal_plots = [], []
-    min_lines, max_lines = [], []
-    bias_line = skew_buy_line = skew_sell_line = skew_legend = None
-
+    comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = [], [], [], [], []
     if not combined_only:
-        comp_plots, comp_imgs, comp_ltps, stat_plots, signal_plots, min_lines, max_lines, \
-            bias_line, skew_buy_line, skew_sell_line, skew_legend = _build_detail_windows(
-                win_components, win_stats, win_pct, p_combined)
+        comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = _build_detail_windows(win_components)
 
     for w in windows:
         w.show()
-
-    signal_visible = [True]
-    bias_rolling = bias_rolling if bias_rolling is not None else [False]
 
     w = {
         "app": app,
@@ -308,63 +198,17 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
         "comp_plots": comp_plots,
         "comp_imgs": comp_imgs,
         "comp_ltps": comp_ltps,
-        "stat_plots": stat_plots,
-        "signal_plots": signal_plots,
         "min_lines": min_lines,
         "max_lines": max_lines,
-        "signal_visible": signal_visible,
-        "img_bias": img_bias,
-        "p_ribbon": p_ribbon,
-        "bias_rolling": bias_rolling,
-        "bias_line": bias_line,
-        "skew_buy_line": skew_buy_line,
-        "skew_sell_line": skew_sell_line,
-        "skew_legend": skew_legend,
         "vol_buy": vol_buy,
         "vol_sell": vol_sell,
         "caches": {},  # id(instance) -> _RowCache
     }
 
-    if not combined_only:
-        _add_buttons(w)
-
     if sync_ranges:
         _link_all_ranges(w)
 
     return w
-
-
-def _add_buttons(w):
-    signal_plots, signal_visible, bias_rolling = w["signal_plots"], w["signal_visible"], w["bias_rolling"]
-
-    toggle_btn = QtWidgets.QPushButton("Hide Cnt")
-    toggle_btn.setCheckable(True)
-
-    def _toggle_signals(checked):
-        visible = not checked
-        signal_visible[0] = visible
-        toggle_btn.setText("Show Cnt" if checked else "Hide Cnt")
-        for sp_cnt, _ in signal_plots:
-            sp_cnt.setVisible(visible)
-
-    toggle_btn.toggled.connect(_toggle_signals)
-    toggle_btn.setFixedWidth(120)
-    toggle_btn.show()
-
-    bias_btn = QtWidgets.QPushButton("Bias: cumulative")
-    bias_btn.setCheckable(True)
-
-    def _toggle_bias(checked):
-        bias_rolling[0] = checked
-        bias_btn.setText(f"Bias: rolling {BIAS_WINDOW}" if checked else "Bias: cumulative")
-
-    bias_btn.toggled.connect(_toggle_bias)
-    bias_btn.setFixedWidth(160)
-    bias_btn.show()
-
-    # held so Qt doesn't garbage-collect the buttons and their connections
-    w["toggle_btn"] = toggle_btn
-    w["bias_btn"] = bias_btn
 
 
 def _link_all_ranges(w):
@@ -422,7 +266,7 @@ def _combined_codes(hl_buy, lh_buy, hl_sell, lh_sell):
     return heatmap
 
 
-SERIES = ("n_valid", "n_pos", "max", "mean", "min", "cnt", "lo_price", "hi_price")
+SERIES = ("lo_price", "hi_price")  # per-row active price bounds (component plots)
 
 
 class _RowCache:
@@ -433,11 +277,11 @@ class _RowCache:
     rows added since the last one, instead of the whole session (~280 ms on a
     20-day lookback). The active price range only widens (aggdf only grows),
     and a newly active price is NaN in every older row, so widening just pads
-    the old rows with 16 (transparent) and leaves their stats untouched.
+    the old rows with 16 (transparent) and leaves their per-row series untouched.
     """
 
     def __init__(self, detail):
-        self.detail = detail      # also keep the 4 component maps + row stats
+        self.detail = detail      # also keep the 4 component maps + boundary lines
         self.rows = 0
         self.lo = self.hi = None  # prices of the first/last cached column
         self.heat = None          # (capacity, width) uint8 combined codes
@@ -470,25 +314,17 @@ class _RowCache:
         arrs = [getattr(inst, key)[side][s:rows_used, cols] for _, key, side, _ in COMPONENT_SPECS]
         self.heat[s:rows_used] = _combined_codes(*arrs)
 
-        for i, (arr, (_, _, _, code)) in enumerate(zip(arrs, COMPONENT_SPECS)):
-            new = dict(zip(("n_valid", "n_pos"), _row_counts(arr)))
-            if self.detail:
+        if self.detail:
+            for i, (arr, (_, _, _, code)) in enumerate(zip(arrs, COMPONENT_SPECS)):
                 self.comp[i][s:rows_used] = _make_component_map(arr, code)
-                has = new["n_valid"] > 0
-                for k, f in (("max", np.nanmax), ("mean", np.nanmean), ("min", np.nanmin)):
-                    v = np.full(arr.shape[0], np.nan)
-                    if has.any():
-                        v[has] = f(arr[has], axis=1)
-                    new[k] = v
-                new["cnt"] = (arr > 0).sum(axis=1).astype(float)
-                new["lo_price"], new["hi_price"] = _active_bounds_series(arr, first_col, inst.base_ltp)
-            for k, v in new.items():
-                self.series[k][i] = np.concatenate([self.series[k][i], v])
+                lo_p, hi_p = _active_bounds_series(arr, first_col, inst.base_ltp)
+                self.series["lo_price"][i] = np.concatenate([self.series["lo_price"][i], lo_p])
+                self.series["hi_price"][i] = np.concatenate([self.series["hi_price"][i], hi_p])
         self.rows = rows_used
 
 
 def _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used):
-    """Component heatmap, boundary lines and stats plots for one signal."""
+    """Component heatmap and its boundary lines for one signal."""
     w["comp_imgs"][i].setImage(_fit_rows(c.comp[i][:rows_used]), autoLevels=False)
     w["comp_imgs"][i].setRect(rect)
     w["comp_ltps"][i].setData(x_ltp, y_ltp)
@@ -498,18 +334,6 @@ def _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used):
     fin_min, fin_max = np.isfinite(min_series), np.isfinite(max_series)
     w["min_lines"][i].setData(row_x[fin_min], min_series[fin_min])
     w["max_lines"][i].setData(row_x[fin_max], max_series[fin_max])
-
-    has_data = c.series["n_valid"][i] > 0
-    if has_data.any():
-        xv = row_x[has_data]
-        _, sp_max, sp_mean, sp_min = w["stat_plots"][i]
-        sp_max.setData(xv,  c.series["max"][i][has_data])
-        sp_mean.setData(xv, c.series["mean"][i][has_data])
-        sp_min.setData(xv,  c.series["min"][i][has_data])
-
-        if w["signal_visible"][0]:
-            _, cnt_line = w["signal_plots"][i]
-            cnt_line.setData(xv, c.series["cnt"][i][has_data])
 
 
 def render(instance, w):
@@ -546,29 +370,6 @@ def render(instance, w):
         for i in range(len(COMPONENT_SPECS)):
             _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used)
 
-    # Cumulative pos% differentials, in COMPONENT_SPECS order: hl_buy, lh_buy, hl_sell, lh_sell.
-    counts = list(zip(c.series["n_valid"], c.series["n_pos"]))
-    pct_hl_buy, pct_lh_buy, pct_hl_sell, pct_lh_sell = (_pct_from_counts(nv, npos) for nv, npos in counts)
-    bias = (pct_hl_buy + pct_lh_buy) - (pct_hl_sell + pct_lh_sell)
-    skew_buy  = pct_hl_buy  - pct_lh_buy
-    skew_sell = pct_hl_sell - pct_lh_sell
-    for key, series in (("bias_line", bias),
-                        ("skew_buy_line", skew_buy),
-                        ("skew_sell_line", skew_sell)):
-        if w[key] is None:
-            continue
-        fin = np.isfinite(series)
-        w[key].setData(row_x[fin], series[fin])
-
-    # Ribbon along the bottom of the price plot: sign and strength of the bias.
-    if w["bias_rolling"][0]:
-        roll = [_pct_from_counts(nv, npos, window=BIAS_WINDOW) for nv, npos in counts]
-        ribbon_bias = (roll[0] + roll[1]) - (roll[2] + roll[3])
-    else:
-        ribbon_bias = bias
-    w["img_bias"].setImage(_fit_rows(_bias_ribbon_rgba(ribbon_bias)), autoLevels=False)
-    w["img_bias"].setRect(QRectF(0, 0, rows_used, 1))
-
 
 def delta_graph(instance, multiday=None):
     """
@@ -590,7 +391,7 @@ def delta_graph(instance, multiday=None):
         variants = {"Today only": lambda: instance}
         # A feed's instance is None until its history is folded in.
         variants.update({label: (lambda f=feed: f.instance) for label, feed in multiday.items()})
-        vw = variant_window(variants, w["bias_rolling"])
+        vw = variant_window(variants)
         vtimer = pg.QtCore.QTimer()
         vtimer.timeout.connect(vw["draw"])
         vtimer.start(MULTIDAY_REFRESH_MS)
@@ -600,14 +401,14 @@ def delta_graph(instance, multiday=None):
     w["app"].exec()
 
 
-def variant_window(variants, bias_rolling, title="Lookback"):
+def variant_window(variants, title="Lookback"):
     """
     One combined window plus a dropdown choosing which instance it draws, so
     only one variant pays the render cost at a time. variants: {label: callable
     returning the instance, or None while it is still loading}. Defaults to the
     second entry (the first lookback), since the daily scene already shows today.
     """
-    w = build_windows(combined_only=True, title=title, bias_rolling=bias_rolling)
+    w = build_windows(combined_only=True, title=title)
     combo = QtWidgets.QComboBox()
     combo.addItems(list(variants))
     combo.setCurrentIndex(min(1, len(variants) - 1))
@@ -648,5 +449,5 @@ def show_static(instance, others=None):
     if others:
         variants = {"Today only": lambda: instance}
         variants.update({label: (lambda i=inst: i) for label, inst in others.items()})
-        w["others"] = variant_window(variants, w["bias_rolling"])
+        w["others"] = variant_window(variants)
     w["app"].exec()
