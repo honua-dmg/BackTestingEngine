@@ -70,11 +70,20 @@ def _pos_pct(arr, window=None):
     last `window` ticks, so the result tracks regime changes instead of
     flattening out as the session grows.
     """
+    return _pct_from_counts(*_row_counts(arr), window=window)
+
+
+def _row_counts(arr):
+    """Per-row (valid cells, cells >= 0)."""
+    valid = ~np.isnan(arr)
+    return valid.sum(axis=1).astype(float), (valid & (arr >= 0)).sum(axis=1).astype(float)
+
+
+def _pct_from_counts(n_valid, n_pos, window=None):
     # ponytail: same math as backtest.export_mark_stats.cumulative_pos_neg_pct,
     # duplicated because importing that module pulls in config/S3 credentials.
-    valid = ~np.isnan(arr)
-    cum_valid = np.cumsum(valid.sum(axis=1).astype(float))
-    cum_pos = np.cumsum((valid & (arr >= 0)).sum(axis=1).astype(float))
+    cum_valid = np.cumsum(n_valid)
+    cum_pos = np.cumsum(n_pos)
     if window:
         # Subtract the prefix that has fallen out of the trailing window.
         pad = np.zeros(window)
@@ -313,6 +322,7 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined", bias
         "skew_legend": skew_legend,
         "vol_buy": vol_buy,
         "vol_sell": vol_sell,
+        "caches": {},  # id(instance) -> _RowCache
     }
 
     if not combined_only:
@@ -397,53 +407,8 @@ def components(instance):
 
     return (lh_buy,hl_buy,lh_sell,hl_sell)
 
-def _render_component(w, i, arr_f, code, rect, x_ltp, y_ltp, row_x, min_idx, base_ltp):
-    """Component heatmap, boundary lines and stats plots for one signal."""
-    w["comp_imgs"][i].setImage(_fit_rows(_make_component_map(arr_f, code)), autoLevels=False)
-    w["comp_imgs"][i].setRect(rect)
-    w["comp_ltps"][i].setData(x_ltp, y_ltp)
-
-    has_data = ~np.all(np.isnan(arr_f), axis=1)
-    row_max  = np.full(arr_f.shape[0], np.nan)
-    row_mean = np.full(arr_f.shape[0], np.nan)
-    row_min  = np.full(arr_f.shape[0], np.nan)
-    if has_data.any():
-        row_max[has_data]  = np.nanmax(arr_f[has_data],  axis=1)
-        row_mean[has_data] = np.nanmean(arr_f[has_data], axis=1)
-        row_min[has_data]  = np.nanmin(arr_f[has_data],  axis=1)
-
-    # Min/max active LH/HL boundary lines on the component plot.
-    min_series, max_series = _active_bounds_series(arr_f, min_idx, base_ltp)
-    fin_min, fin_max = np.isfinite(min_series), np.isfinite(max_series)
-    w["min_lines"][i].setData(row_x[fin_min], min_series[fin_min])
-    w["max_lines"][i].setData(row_x[fin_max], max_series[fin_max])
-
-    if has_data.any():
-        xv = row_x[has_data]
-        _, sp_max, sp_mean, sp_min = w["stat_plots"][i]
-        sp_max.setData(xv,  row_max[has_data])
-        sp_mean.setData(xv, row_mean[has_data])
-        sp_min.setData(xv,  row_min[has_data])
-
-        if w["signal_visible"][0]:
-            _, cnt_line = w["signal_plots"][i]
-            cnt_line.setData(xv, (arr_f[has_data] > 0).sum(axis=1))
-
-
-def render(instance, w):
-    """Compute one frame from instance's current state and push it into the scene."""
-    rows_used = int(instance.curr_time_idx)
-    if rows_used < 1:
-        return
-
-    min_idx, max_idx = _active_price_bounds(instance.aggdf_buy, instance.aggdf_sell)
-    col_slice = slice(min_idx, max_idx + 1)
-
-    lh_buy  = instance.lowHigh['buy'][:rows_used,  col_slice]
-    hl_buy  = instance.highLow['buy'][:rows_used,  col_slice]
-    lh_sell = instance.lowHigh['sell'][:rows_used, col_slice]
-    hl_sell = instance.highLow['sell'][:rows_used, col_slice]
-
+def _combined_codes(hl_buy, lh_buy, hl_sell, lh_sell):
+    """0..15 state per cell (4*buy + sell, each lh + 2*hl), 16 where both sides are NaN."""
     valid_buy  = ~np.isnan(lh_buy)
     valid_sell = ~np.isnan(lh_sell)
 
@@ -454,12 +419,114 @@ def render(instance, w):
 
     heatmap = sell_code + 4 * buy_code
     heatmap[~(valid_buy | valid_sell)] = 16
+    return heatmap
 
-    min_ltp = float(instance.base_ltp + min_idx)
-    max_ltp = float(instance.base_ltp + max_idx)
+
+SERIES = ("n_valid", "n_pos", "max", "mean", "min", "cnt", "lo_price", "hi_price")
+
+
+class _RowCache:
+    """
+    Everything render() derives per row, for one instance in one scene.
+
+    A heatmap row never changes after its tick, so each frame computes only the
+    rows added since the last one, instead of the whole session (~280 ms on a
+    20-day lookback). The active price range only widens (aggdf only grows),
+    and a newly active price is NaN in every older row, so widening just pads
+    the old rows with 16 (transparent) and leaves their stats untouched.
+    """
+
+    def __init__(self, detail):
+        self.detail = detail      # also keep the 4 component maps + row stats
+        self.rows = 0
+        self.lo = self.hi = None  # prices of the first/last cached column
+        self.heat = None          # (capacity, width) uint8 combined codes
+        self.comp = []            # 4 x (capacity, width) uint8 component codes
+        # per-row series, per component in COMPONENT_SPECS order
+        self.series = {k: [np.zeros(0) for _ in COMPONENT_SPECS] for k in SERIES}
+
+    def _realloc(self, lo, hi, capacity):
+        new = [np.full((capacity, hi - lo + 1), 16, dtype=np.uint8)
+               for _ in range(5 if self.detail else 1)]
+        if self.heat is not None:
+            off = self.lo - lo
+            for dst, src in zip(new, [self.heat] + self.comp):
+                dst[:self.rows, off:off + src.shape[1]] = src[:self.rows]
+        self.heat, self.comp = new[0], new[1:]
+        self.lo, self.hi = lo, hi
+
+    def update(self, inst, rows_used, min_idx, max_idx):
+        lo, hi = inst.base_ltp + min_idx, inst.base_ltp + max_idx
+        if self.heat is None:
+            self._realloc(lo, hi, max(rows_used, inst.HEIGHT))
+        elif lo < self.lo or hi > self.hi or rows_used > self.heat.shape[0]:
+            self._realloc(min(lo, self.lo), max(hi, self.hi),
+                          max(rows_used, inst.HEIGHT, self.heat.shape[0]))
+        s = self.rows
+        if s >= rows_used:
+            return
+        first_col = self.lo - inst.base_ltp
+        cols = slice(first_col, self.hi - inst.base_ltp + 1)
+        arrs = [getattr(inst, key)[side][s:rows_used, cols] for _, key, side, _ in COMPONENT_SPECS]
+        self.heat[s:rows_used] = _combined_codes(*arrs)
+
+        for i, (arr, (_, _, _, code)) in enumerate(zip(arrs, COMPONENT_SPECS)):
+            new = dict(zip(("n_valid", "n_pos"), _row_counts(arr)))
+            if self.detail:
+                self.comp[i][s:rows_used] = _make_component_map(arr, code)
+                has = new["n_valid"] > 0
+                for k, f in (("max", np.nanmax), ("mean", np.nanmean), ("min", np.nanmin)):
+                    v = np.full(arr.shape[0], np.nan)
+                    if has.any():
+                        v[has] = f(arr[has], axis=1)
+                    new[k] = v
+                new["cnt"] = (arr > 0).sum(axis=1).astype(float)
+                new["lo_price"], new["hi_price"] = _active_bounds_series(arr, first_col, inst.base_ltp)
+            for k, v in new.items():
+                self.series[k][i] = np.concatenate([self.series[k][i], v])
+        self.rows = rows_used
+
+
+def _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used):
+    """Component heatmap, boundary lines and stats plots for one signal."""
+    w["comp_imgs"][i].setImage(_fit_rows(c.comp[i][:rows_used]), autoLevels=False)
+    w["comp_imgs"][i].setRect(rect)
+    w["comp_ltps"][i].setData(x_ltp, y_ltp)
+
+    # Min/max active LH/HL boundary lines on the component plot.
+    min_series, max_series = c.series["lo_price"][i], c.series["hi_price"][i]
+    fin_min, fin_max = np.isfinite(min_series), np.isfinite(max_series)
+    w["min_lines"][i].setData(row_x[fin_min], min_series[fin_min])
+    w["max_lines"][i].setData(row_x[fin_max], max_series[fin_max])
+
+    has_data = c.series["n_valid"][i] > 0
+    if has_data.any():
+        xv = row_x[has_data]
+        _, sp_max, sp_mean, sp_min = w["stat_plots"][i]
+        sp_max.setData(xv,  c.series["max"][i][has_data])
+        sp_mean.setData(xv, c.series["mean"][i][has_data])
+        sp_min.setData(xv,  c.series["min"][i][has_data])
+
+        if w["signal_visible"][0]:
+            _, cnt_line = w["signal_plots"][i]
+            cnt_line.setData(xv, c.series["cnt"][i][has_data])
+
+
+def render(instance, w):
+    """Compute one frame from instance's current state and push it into the scene."""
+    rows_used = int(instance.curr_time_idx)
+    if rows_used < 1:
+        return
+
+    min_idx, max_idx = _active_price_bounds(instance.aggdf_buy, instance.aggdf_sell)
+    # One cache per instance: the lookback window switches instances.
+    c = w["caches"].setdefault(id(instance), _RowCache(detail=not w["combined_only"]))
+    c.update(instance, rows_used, min_idx, max_idx)
+
+    min_ltp, max_ltp = float(c.lo), float(c.hi)
     rect = QRectF(0, min_ltp, rows_used, max(1.0, max_ltp - min_ltp + 1.0))
 
-    w["img_combined"].setImage(_fit_rows(heatmap), autoLevels=False)
+    w["img_combined"].setImage(_fit_rows(c.heat[:rows_used]), autoLevels=False)
     w["img_combined"].setRect(rect)
 
     ltp_vals  = instance.ltpdf[:rows_used, 0].astype(float)
@@ -475,15 +542,13 @@ def render(instance, w):
     w["vol_buy"].setData(edges, instance.ltpdf[:rows_used, 1].astype(float))
     w["vol_sell"].setData(edges, instance.ltpdf[:rows_used, 2].astype(float))
 
-    arrays = [hl_buy, lh_buy, hl_sell, lh_sell]
     if not w["combined_only"]:
-        # No float64 copies of the slices: on a 4-week lookback that's ~1 GB per frame.
-        for i, (arr, code) in enumerate(zip(arrays, [8, 4, 2, 1])):
-            _render_component(w, i, arr, code, rect, x_ltp, y_ltp, row_x, min_idx, instance.base_ltp)
+        for i in range(len(COMPONENT_SPECS)):
+            _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used)
 
-
-    # Cumulative pos% differentials. arrays order is hl_buy, lh_buy, hl_sell, lh_sell.
-    pct_hl_buy, pct_lh_buy, pct_hl_sell, pct_lh_sell = (_pos_pct(a) for a in arrays)
+    # Cumulative pos% differentials, in COMPONENT_SPECS order: hl_buy, lh_buy, hl_sell, lh_sell.
+    counts = list(zip(c.series["n_valid"], c.series["n_pos"]))
+    pct_hl_buy, pct_lh_buy, pct_hl_sell, pct_lh_sell = (_pct_from_counts(nv, npos) for nv, npos in counts)
     bias = (pct_hl_buy + pct_lh_buy) - (pct_hl_sell + pct_lh_sell)
     skew_buy  = pct_hl_buy  - pct_lh_buy
     skew_sell = pct_hl_sell - pct_lh_sell
@@ -497,7 +562,7 @@ def render(instance, w):
 
     # Ribbon along the bottom of the price plot: sign and strength of the bias.
     if w["bias_rolling"][0]:
-        roll = [_pos_pct(a, window=BIAS_WINDOW) for a in arrays]
+        roll = [_pct_from_counts(nv, npos, window=BIAS_WINDOW) for nv, npos in counts]
         ribbon_bias = (roll[0] + roll[1]) - (roll[2] + roll[3])
     else:
         ribbon_bias = bias
