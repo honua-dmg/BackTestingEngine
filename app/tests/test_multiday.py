@@ -213,3 +213,32 @@ def test_read_starts_handles_bom_files_from_windows(tmp_path, encoding):
     p = tmp_path / "lookback_starts.txt"
     p.write_text("2026-10-03\r\n2026-10-17\r\n", encoding=encoding)
     assert md.read_starts(p) == [dt.date(2026, 10, 17), dt.date(2026, 10, 3)]
+
+
+def _no_s3(_):
+    raise AssertionError("S3 called for a locally cached day")
+
+
+def test_has_day_uses_local_files_before_s3(tmp_path, monkeypatch):
+    import backtest.export_mark_stats as ems
+    monkeypatch.setattr(md, "_profile_path", lambda d: str(tmp_path / f"agg-{d}.csv"))
+    monkeypatch.setattr(md, "_tick_path", lambda d: str(tmp_path / f"tick-{d}.csv"))
+    (tmp_path / "agg-2026-11-02.csv").write_text("ltp,buy,sell\n")
+    (tmp_path / "tick-2026-11-03.csv").write_text("x\n")
+    monkeypatch.setattr(ems, "s3_key_exists", _no_s3)
+    assert md.has_day("2026-11-02") and md.has_day("2026-11-03")
+
+    asked = []
+    monkeypatch.setattr(ems, "s3_key_exists", lambda d: asked.append(d) or False)
+    assert md.has_day("2026-11-04") is False
+    assert asked == ["2026-11-04"]
+
+
+def test_range_windows_check_each_date_once_across_overlapping_starts():
+    asked = []
+    starts = [dt.date(2026, 11, 2), dt.date(2026, 10, 26)]
+    out = md.range_windows(starts, THU, lambda d: asked.append(d) or True)
+    assert sorted(asked) == sorted(set(asked))  # no date checked twice
+    assert out[md.range_label(starts[0], THU)] == ["2026-11-02", "2026-11-03", "2026-11-04"]
+    assert out[md.range_label(starts[1], THU)][0] == "2026-10-26"
+    assert len(out[md.range_label(starts[1], THU)]) == 8

@@ -118,6 +118,22 @@ def _profile_path(date_str):
     return f"{FILEPATH}/aggdf/{EXCHANGE}/{STOCKS[0]}/{date_str}.csv"
 
 
+def _tick_path(date_str):
+    # Same path download_file writes to.
+    return f"{FILEPATH}/{EXCHANGE}/{STOCKS[0]}/{date_str}.csv"
+
+
+def has_day(date_str):
+    """
+    Does date_str have tick data? Local cache first (stored aggdf or downloaded
+    ticks; both exist only for days S3 had), S3 HEAD only for days never fetched.
+    """
+    if os.path.exists(_profile_path(date_str)) or os.path.exists(_tick_path(date_str)):
+        return True
+    from backtest.export_mark_stats import s3_key_exists
+    return s3_key_exists(date_str)
+
+
 def day_profile(date_str):
     """Stored volume profile for a date; built from the S3 ticks on first use."""
     path = _profile_path(date_str)
@@ -160,8 +176,15 @@ def default_windows(today, has_data, lookbacks=LOOKBACKS):
 
 
 def range_windows(starts, end, has_data):
-    """{label: dates} with one [start, end) window per start date, in starts order."""
-    return {range_label(s, end): range_dates(s, end, has_data) for s in starts}
+    """
+    {label: dates} with one [start, end) window per start date, in starts order.
+    Dates are checked once from the earliest start; each window is a tail of that.
+    """
+    for s in starts:
+        if s >= end:
+            raise ValueError(f"lookback start {s} is not before end {end}")
+    days = range_dates(min(starts), end, has_data) if starts else []
+    return {range_label(s, end): [d for d in days if d >= s.isoformat()] for s in starts}
 
 
 def fold_lookbacks(windows):
@@ -211,11 +234,10 @@ class MultiDayFeed:
 
 def _seed_worker(feeds, starts, today):
     try:
-        from backtest.export_mark_stats import s3_key_exists
         if starts:
-            windows = range_windows(starts, today, s3_key_exists)
+            windows = range_windows(starts, today, has_day)
         else:
-            windows = default_windows(today, s3_key_exists)
+            windows = default_windows(today, has_day)
         for label, instance in fold_lookbacks(windows).items():
             feeds[label].attach(instance)
         logging.info(f"[MULTIDAY] live: {list(feeds)}")
