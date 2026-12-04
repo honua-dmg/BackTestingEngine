@@ -8,7 +8,7 @@ from StockAnalyser import Delta_analysis
 from live.ws_producer import start_producer
 from live.delta_consumer import start_consumer
 from live.delta_graph import delta_graph
-from live.multiday import start_multiday
+from live.multiday import read_starts, start_multiday
 from live.signal_dashboard import start_dashboard
 
 LOCK = 'live:lock'
@@ -47,8 +47,11 @@ def run():
     r.set('end', 'false')
 
     instance = Delta_analysis()
-    # Lookback instances: today on top of 1..4 weeks of folded history.
-    multiday, seed_thread = start_multiday()
+    # Lookback instances: today on top of folded history, one per start date in
+    # lookback_starts.txt (repo root), or 1..4 weeks when it's missing/empty.
+    starts = read_starts()
+    logging.info(f"[MAIN] lookback starts: {[str(s) for s in starts] or 'default 5/10/15/20 days'}")
+    multiday, seed_thread = start_multiday(starts)
     producer_thread = start_producer(stock)
     consumer_thread = start_consumer(stock, instance, extras=list(multiday.values()))
     dashboard_thread = start_dashboard(stock)

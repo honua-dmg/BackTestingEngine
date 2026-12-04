@@ -178,3 +178,6 @@ test.txt
 
 test.csv
 *.rdb
+
+# live lookback start dates, one per line (see app/live/multiday.py)
+lookback_starts.txt

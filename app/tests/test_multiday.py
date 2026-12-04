@@ -80,13 +80,38 @@ def test_failed_feed_drops_ticks():
     assert feed._pending == []
 
 
-def test_each_lookback_folds_its_own_tail_of_history(monkeypatch):
-    folded = []
-    monkeypatch.setattr(md, "fold_days", lambda days: folded.append(list(days)) or len(days))
+def test_default_windows_take_each_tail_of_history(monkeypatch):
     history = [f"d{i}" for i in range(7)]
-    out = md.fold_lookbacks(history, [2, 5, 10])
-    assert folded == [history[-2:], history[-5:], history]  # 10 > 7: all of it
-    assert list(out) == [md.lookback_label(n) for n in (2, 5, 10)]
+    monkeypatch.setattr(md, "lookback_dates", lambda today, n, has: history)
+    out = md.default_windows(THU, _all_days, [2, 5, 10])
+    assert out == {md.lookback_label(2): history[-2:],
+                   md.lookback_label(5): history[-5:],
+                   md.lookback_label(10): history}  # 10 > 7: all of it
+
+
+def test_range_windows_one_per_start_in_given_order():
+    starts = [dt.date(2026, 11, 2), dt.date(2026, 10, 30)]
+    out = md.range_windows(starts, THU, _all_days)
+    assert list(out) == [md.range_label(s, THU) for s in starts]
+    assert out[md.range_label(starts[0], THU)] == ["2026-11-02", "2026-11-03", "2026-11-04"]
+
+
+def test_fold_lookbacks_folds_each_window(monkeypatch):
+    monkeypatch.setattr(md, "fold_days", len)
+    assert md.fold_lookbacks({"a": ["x"], "b": ["x", "y"]}) == {"a": 1, "b": 2}
+
+
+def test_start_multiday_rejects_start_on_or_after_today_before_threading(monkeypatch):
+    monkeypatch.setattr(md.threading, "Thread", MagicMock())
+    with pytest.raises(ValueError, match="2026-11-05"):
+        md.start_multiday(starts=[THU], today=THU)
+    md.threading.Thread.assert_not_called()
+
+
+def test_start_multiday_labels_feeds_by_start(monkeypatch):
+    monkeypatch.setattr(md.threading, "Thread", MagicMock())
+    feeds, _ = md.start_multiday(starts=[dt.date(2026, 11, 2)], today=THU)
+    assert list(feeds) == [md.range_label(dt.date(2026, 11, 2), THU)]
 
 
 # --- aggdf folding ---------------------------------------------------------

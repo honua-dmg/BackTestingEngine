@@ -1,9 +1,11 @@
 """
 Lookback Delta_analysis instances for the live pipeline and the notebook.
 
-Each lookback is an instance that parses today's ticks on top of the last N
-trading days, so today's heatmap can be read against 1..4 weeks of history.
-(Today-only is the daily instance itself.)
+Each lookback is an instance that parses today's ticks on top of folded
+history: by default the last 5/10/15/20 trading days (1..4 weeks), or, given
+start dates (lookback_starts.txt live, LOOKBACK_STARTS in the notebook), every
+trading day from each start date up to today. (Today-only is the daily
+instance itself.)
 
 Every heatmap row depends only on the running aggregates (volume per price),
 so a past day's whole influence is its final aggdf. History is folded in as
@@ -148,13 +150,23 @@ def fold_days(dates):
     return instance
 
 
-def fold_lookbacks(history, lookbacks=LOOKBACKS):
-    """{label: instance folded from the last n history dates} per lookback."""
+def default_windows(today, has_data, lookbacks=LOOKBACKS):
+    """{label: dates} for the last n trading days before today, per lookback."""
+    history = lookback_dates(today, max(lookbacks), has_data)
+    return {lookback_label(n): history[max(len(history) - n, 0):] for n in lookbacks}
+
+
+def range_windows(starts, end, has_data):
+    """{label: dates} with one [start, end) window per start date, in starts order."""
+    return {range_label(s, end): range_dates(s, end, has_data) for s in starts}
+
+
+def fold_lookbacks(windows):
+    """{label: instance folded from that window's dates}."""
     out = {}
-    for n in lookbacks:
-        days = history[max(len(history) - n, 0):]
-        out[lookback_label(n)] = fold_days(days)
-        logging.info(f"[MULTIDAY] {lookback_label(n)}: folded {days[:1]}..{days[-1:]}")
+    for label, days in windows.items():
+        out[label] = fold_days(days)
+        logging.info(f"[MULTIDAY] {label}: folded {len(days)} days {days[:1]}..{days[-1:]}")
     return out
 
 
@@ -194,12 +206,14 @@ class MultiDayFeed:
             self._pending.clear()
 
 
-def _seed_worker(feeds, lookbacks, today):
+def _seed_worker(feeds, starts, today):
     try:
         from backtest.export_mark_stats import s3_key_exists
-        history = lookback_dates(today, max(lookbacks), s3_key_exists)
-        logging.info(f"[MULTIDAY] history {history}")
-        for label, instance in fold_lookbacks(history, lookbacks).items():
+        if starts:
+            windows = range_windows(starts, today, s3_key_exists)
+        else:
+            windows = default_windows(today, s3_key_exists)
+        for label, instance in fold_lookbacks(windows).items():
             feeds[label].attach(instance)
         logging.info(f"[MULTIDAY] live: {list(feeds)}")
     except Exception:
@@ -208,11 +222,19 @@ def _seed_worker(feeds, lookbacks, today):
             feed.fail()
 
 
-def start_multiday(lookbacks=LOOKBACKS, today=None):
-    """Return {label: MultiDayFeed} and the thread folding their history."""
-    feeds = {lookback_label(n): MultiDayFeed() for n in lookbacks}
+def start_multiday(starts=None, today=None):
+    """
+    Return {label: MultiDayFeed} and the thread folding their history.
+    starts: one [start, today) window per date; empty/None -> LOOKBACKS.
+    """
     today = today or dt.date.today()
-    t = threading.Thread(target=_seed_worker, args=(feeds, lookbacks, today),
+    for s in starts or []:
+        if s >= today:  # fail at startup, not quietly inside the seed thread
+            raise ValueError(f"lookback start {s} is not before end {today}")
+    labels = ([range_label(s, today) for s in starts] if starts
+              else [lookback_label(n) for n in LOOKBACKS])
+    feeds = {label: MultiDayFeed() for label in labels}
+    t = threading.Thread(target=_seed_worker, args=(feeds, starts, today),
                          name="MultiDaySeed", daemon=True)
     t.start()
     return feeds, t
