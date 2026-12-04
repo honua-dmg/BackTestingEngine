@@ -206,3 +206,10 @@ def test_time_axis_grows_past_initial_height(monkeypatch):
         inst.parse(t)
     assert inst.HEIGHT >= inst.curr_time_idx > 50
     assert inst.lowHigh['buy'].dtype == np.float32  # np.pad keeps the dtype
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])  # Notepad BOM, PowerShell 5.1 `>`
+def test_read_starts_handles_bom_files_from_windows(tmp_path, encoding):
+    p = tmp_path / "lookback_starts.txt"
+    p.write_text("2026-10-03\r\n2026-10-17\r\n", encoding=encoding)
+    assert md.read_starts(p) == [dt.date(2026, 10, 17), dt.date(2026, 10, 3)]

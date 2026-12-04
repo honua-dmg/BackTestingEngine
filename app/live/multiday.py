@@ -89,8 +89,11 @@ def parse_starts(lines):
 def read_starts(path=STARTS_FILE):
     if not os.path.exists(path):
         return []
-    with open(path) as f:
-        return parse_starts(f.readlines())
+    # Not open(): Windows defaults to cp1252, PowerShell 5.1 `>` writes UTF-16,
+    # and Notepad may add a UTF-8 BOM.
+    raw = Path(path).read_bytes()
+    bom16 = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+    return parse_starts(raw.decode("utf-16" if bom16 else "utf-8-sig").splitlines())
 
 
 def volume_profile(ticks):
