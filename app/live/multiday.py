@@ -9,7 +9,8 @@ instance itself.)
 
 Every heatmap row depends only on the running aggregates (volume per price),
 so a past day's whole influence is its final aggdf. History is folded in as
-stored per-day aggdfs; no past rows are computed, only today's.
+stored per-day aggdfs, except the window's last day (yesterday), which is
+replayed tick by tick so each plot shows yesterday's session then today's.
 
 Folding can still take a while the first time (S3 download per uncached day),
 so live it runs in a background thread. Live ticks that arrive in the meantime
@@ -134,12 +135,8 @@ def has_day(date_str):
     return s3_key_exists(date_str)
 
 
-def day_profile(date_str):
-    """Stored volume profile for a date; built from the S3 ticks on first use."""
-    path = _profile_path(date_str)
-    if os.path.exists(path):
-        return pd.read_csv(path)
-
+def day_ticks(date_str):
+    """One day's raw ticks (dicts, in order), downloaded from S3 if not local."""
     # Imported here: these pull in kiteconnect/S3 and call logging.basicConfig
     # at import, which would otherwise override delta_main's logging setup.
     from backtest.export_mark_stats import download_file
@@ -148,11 +145,32 @@ def day_profile(date_str):
     download_file(date_str)
     df = get_all_tick_data(date_str)
     if df is None or df.empty:
+        return []
+    return [row.to_dict() for _, row in df.iterrows()]
+
+
+def day_profile(date_str):
+    """Stored volume profile for a date; built from the S3 ticks on first use."""
+    path = _profile_path(date_str)
+    if os.path.exists(path):
+        return pd.read_csv(path)
+    ticks = day_ticks(date_str)
+    if not ticks:
         return volume_profile([])
-    prof = volume_profile(row.to_dict() for _, row in df.iterrows())
+    prof = volume_profile(ticks)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     prof.to_csv(path, index=False)
     return prof
+
+
+def start_day(instance, date_str):
+    """
+    Mark where date_str's rows begin. volume_traded is cumulative per day, so
+    the cleaner's baseline resets at every day boundary.
+    """
+    instance.cleaner.last_traded_vol = 0
+    instance.cleaner.last_ltp = None
+    instance.day_starts[date_str] = instance.curr_time_idx
 
 
 def fold_days(dates):
@@ -188,11 +206,25 @@ def range_windows(starts, end, has_data):
 
 
 def fold_lookbacks(windows):
-    """{label: instance folded from that window's dates}."""
-    out = {}
+    """
+    {label: instance} per window: every day but the last folded as stored
+    aggdfs (no rows), the last (yesterday) replayed tick by tick so the plot
+    shows yesterday's session before today's.
+    """
+    out, ticks_by_day = {}, {}  # every window shares the same yesterday: load it once
     for label, days in windows.items():
-        out[label] = fold_days(days)
-        logging.info(f"[MULTIDAY] {label}: folded {len(days)} days {days[:1]}..{days[-1:]}")
+        inst = fold_days(days[:-1])
+        if days:
+            last = days[-1]
+            if last not in ticks_by_day:
+                ticks_by_day[last] = day_ticks(last)
+            if ticks_by_day[last]:
+                start_day(inst, last)
+                for t in ticks_by_day[last]:
+                    inst.parse(t)
+        out[label] = inst
+        logging.info(f"[MULTIDAY] {label}: folded {len(days[:-1])} days {days[:1]}..{days[-2:-1]}, "
+                     f"replayed {days[-1:]} ({inst.curr_time_idx} rows)")
     return out
 
 
@@ -218,9 +250,10 @@ class MultiDayFeed:
             elif not self.failed:
                 self._pending.append(tick)
 
-    def attach(self, instance):
-        """Replay the buffered live ticks, go live."""
+    def attach(self, instance, today_str):
+        """Mark today's start, replay the buffered live ticks, go live."""
         with self._lock:
+            start_day(instance, today_str)
             for tick in self._pending:
                 instance.parse(tick)
             self._pending.clear()
@@ -239,7 +272,7 @@ def _seed_worker(feeds, starts, today):
         else:
             windows = default_windows(today, has_day)
         for label, instance in fold_lookbacks(windows).items():
-            feeds[label].attach(instance)
+            feeds[label].attach(instance, today.isoformat())
         logging.info(f"[MULTIDAY] live: {list(feeds)}")
     except Exception:
         logging.exception("[MULTIDAY] seeding failed; lookback graphs disabled")

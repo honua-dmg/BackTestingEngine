@@ -246,6 +246,7 @@ HEATMAP_DTYPE = np.float32
 class Delta_analysis():
     def __init__(self, volOrQty=True):
         self.cleaner = Algo1() 
+        self.day_starts = {}  # date -> first row of that day (multi-day lookbacks)
         self.volOrQty = volOrQty
         self.HEIGHT = INITIAL_HEIGHT
         self.WIDTH = INITIAL_WIDTH

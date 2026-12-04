@@ -67,7 +67,9 @@ def test_feed_buffers_until_attached_then_replays_in_order():
     feed.parse({"n": 2})
 
     inst = MagicMock()
-    feed.attach(inst)
+    inst.day_starts = {}
+    inst.curr_time_idx = 0
+    feed.attach(inst, "2026-11-05")
     feed.parse({"n": 3})
     assert [c.args[0]["n"] for c in inst.parse.call_args_list] == [1, 2, 3]
 
@@ -96,9 +98,14 @@ def test_range_windows_one_per_start_in_given_order():
     assert out[md.range_label(starts[0], THU)] == ["2026-11-02", "2026-11-03", "2026-11-04"]
 
 
-def test_fold_lookbacks_folds_each_window(monkeypatch):
-    monkeypatch.setattr(md, "fold_days", len)
-    assert md.fold_lookbacks({"a": ["x"], "b": ["x", "y"]}) == {"a": 1, "b": 2}
+def test_fold_lookbacks_folds_all_but_the_last_day_of_each_window(monkeypatch):
+    folded, loaded = [], []
+    monkeypatch.setattr(md, "fold_days", lambda days: folded.append(list(days)) or Delta_analysis())
+    monkeypatch.setattr(md, "day_ticks", lambda d: loaded.append(d) or [])
+    out = md.fold_lookbacks({"a": ["x"], "b": ["w", "x"]})
+    assert list(out) == ["a", "b"]
+    assert folded == [[], ["w"]]
+    assert loaded == ["x"]  # shared yesterday loaded once
 
 
 def test_start_multiday_rejects_start_on_or_after_today_before_threading(monkeypatch):
@@ -242,3 +249,66 @@ def test_range_windows_check_each_date_once_across_overlapping_starts():
     assert out[md.range_label(starts[0], THU)] == ["2026-11-02", "2026-11-03", "2026-11-04"]
     assert out[md.range_label(starts[1], THU)][0] == "2026-10-26"
     assert len(out[md.range_label(starts[1], THU)]) == 8
+
+
+# --- yesterday replayed in every lookback ------------------------------------
+
+def test_start_day_resets_cleaner_baseline_and_marks_row():
+    inst = Delta_analysis()
+    for t in _day(1, start=500.0)[:10]:
+        inst.parse(t)
+    md.start_day(inst, "2026-11-05")
+    assert inst.cleaner.last_traded_vol == 0 and inst.cleaner.last_ltp is None
+    assert inst.day_starts == {"2026-11-05": inst.curr_time_idx}
+
+
+def test_window_replays_its_last_day_and_matches_a_full_replay(monkeypatch):
+    days = [_day(1, start=500.0), _day(2, start=470.0), _day(3, start=530.0)]  # last = today
+    names = ["d0", "d1"]
+    monkeypatch.setattr(md, "day_profile", lambda d: volume_profile(days[names.index(d)]))
+    monkeypatch.setattr(md, "day_ticks", lambda d: days[names.index(d)])
+
+    full = Delta_analysis()  # every day parsed tick by tick
+    for i, d in enumerate(days):
+        md.start_day(full, str(i))
+        for t in d:
+            full.parse(t)
+    y_start = full.day_starts["1"]
+
+    [inst] = md.fold_lookbacks({"w": names}).values()
+    md.start_day(inst, "today")
+    for t in days[2]:
+        inst.parse(t)
+
+    assert inst.day_starts["d1"] == 0
+    assert inst.curr_time_idx == full.curr_time_idx - y_start  # yesterday + today rows
+    lo = max(full.base_ltp, inst.base_ltp)
+    hi = min(full.base_ltp + full.WIDTH, inst.base_ltp + inst.WIDTH) - 1
+    for a, b in zip(_rows_by_price(full, y_start, lo, hi), _rows_by_price(inst, 0, lo, hi)):
+        assert np.array_equal(a, b, equal_nan=True)
+
+
+def test_empty_window_is_today_only(monkeypatch):
+    monkeypatch.setattr(md, "day_ticks", lambda d: pytest.fail("no day to replay"))
+    [inst] = md.fold_lookbacks({"w": []}).values()
+    assert inst.curr_time_idx == 0 and inst.day_starts == {}
+
+
+def test_last_day_without_ticks_records_no_day_start(monkeypatch):
+    monkeypatch.setattr(md, "fold_days", lambda days: Delta_analysis())
+    monkeypatch.setattr(md, "day_ticks", lambda d: [])
+    [inst] = md.fold_lookbacks({"w": ["d0", "d1"]}).values()
+    assert inst.day_starts == {}
+
+
+def test_attach_starts_today_before_replaying_buffered_ticks():
+    feed = MultiDayFeed()
+    for t in _day(1, start=500.0)[:5]:
+        feed.parse(t)
+    inst = Delta_analysis()
+    for t in _day(2, start=470.0):  # yesterday's rows already in
+        inst.parse(t)
+    y_rows = inst.curr_time_idx
+    feed.attach(inst, "2026-11-05")
+    assert inst.day_starts == {"2026-11-05": y_rows}
+    assert inst.curr_time_idx > y_rows
