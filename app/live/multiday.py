@@ -18,6 +18,7 @@ import datetime as dt
 import logging
 import os
 import threading
+from pathlib import Path
 
 import pandas as pd
 
@@ -50,6 +51,44 @@ def lookback_dates(today, n, has_data):
         if d.weekday() < 5 and has_data(d.isoformat()):
             picked.append(d.isoformat())
     return picked[::-1]
+
+
+# Live lookback start dates, one per line; missing/empty -> LOOKBACKS.
+STARTS_FILE = Path(__file__).resolve().parents[2] / "lookback_starts.txt"
+
+
+def range_dates(start, end, has_data):
+    """Trading dates in [start, end), oldest first. No calendar cap: the range bounds it."""
+    if start >= end:
+        raise ValueError(f"lookback start {start} is not before end {end}")
+    days = (start + dt.timedelta(days=i) for i in range((end - start).days))
+    return [d.isoformat() for d in days if d.weekday() < 5 and has_data(d.isoformat())]
+
+
+def range_label(start, end):
+    return f"{start} → {end}"
+
+
+def parse_starts(lines):
+    """Start dates from lines (blank and # lines skipped), deduped, newest first:
+    the shortest window comes first, like LOOKBACKS."""
+    starts = set()
+    for i, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            starts.add(dt.date.fromisoformat(line))
+        except ValueError:
+            raise ValueError(f"lookback_starts.txt line {i}: {raw!r} is not YYYY-MM-DD") from None
+    return sorted(starts, reverse=True)
+
+
+def read_starts(path=STARTS_FILE):
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return parse_starts(f.readlines())
 
 
 def volume_profile(ticks):

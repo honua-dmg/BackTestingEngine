@@ -5,6 +5,7 @@ import datetime as dt
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 import live.multiday as md
 from live.multiday import lookback_dates, MultiDayFeed, volume_profile
@@ -27,6 +28,37 @@ def test_trading_day_lookback_skips_weekends_and_holidays():
 
 def test_four_week_lookback_fits_in_the_calendar_window():
     assert len(lookback_dates(THU, 20, _all_days)) == 20
+
+
+def test_range_includes_start_excludes_end_skips_weekends_and_holidays():
+    # 2026-10-30 Fri, 10-31 Sat, 11-01 Sun, 11-02 Mon, 11-03 holiday, 11-05 Thu = end
+    holiday = {"2026-11-03"}
+    assert md.range_dates(dt.date(2026, 10, 30), THU, lambda d: d not in holiday) == [
+        "2026-10-30", "2026-11-02", "2026-11-04",
+    ]
+
+
+def test_range_starting_on_a_weekend_begins_next_trading_day():
+    assert md.range_dates(dt.date(2026, 10, 31), THU, _all_days)[0] == "2026-11-02"
+
+
+def test_range_start_not_before_end_raises():
+    with pytest.raises(ValueError, match="2026-11-05"):
+        md.range_dates(THU, THU, _all_days)
+
+
+def test_parse_starts_ignores_comments_blanks_crlf_and_dupes_newest_first():
+    lines = ["# windows\n", "2026-10-03\r\n", "\n", "  2026-10-17  \n", "2026-10-03\n"]
+    assert md.parse_starts(lines) == [dt.date(2026, 10, 17), dt.date(2026, 10, 3)]
+
+
+def test_parse_starts_bad_line_names_line_number():
+    with pytest.raises(ValueError, match="line 2"):
+        md.parse_starts(["2026-10-03", "oct 24"])
+
+
+def test_read_starts_missing_file_is_empty(tmp_path):
+    assert md.read_starts(tmp_path / "nope.txt") == []
 
 
 def test_feed_buffers_until_attached_then_replays_in_order():
