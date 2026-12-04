@@ -43,3 +43,15 @@ def test_row_cache_matches_a_full_recompute_as_rows_and_prices_grow(monkeypatch)
             assert np.array_equal(cache.series["lo_price"][i], lo_p, equal_nan=True)
             assert np.array_equal(cache.series["hi_price"][i], hi_p, equal_nan=True)
     assert inst.HEIGHT > 40 and cache.hi - cache.lo > 40  # both growth paths ran
+
+
+def test_day_lines_follow_the_shown_instance():
+    import pyqtgraph as pg
+    from live.delta_graph import _sync_day_lines
+    pg.mkQApp()
+    w = {"p_combined": pg.PlotItem(), "day_lines": {}}
+    _sync_day_lines(w, {"2026-11-04": 0, "2026-11-05": 7000})
+    assert {d: l.value() for d, l in w["day_lines"].items()} == {"2026-11-04": 0, "2026-11-05": 7000}
+    _sync_day_lines(w, {})  # switched to "Today only"
+    assert w["day_lines"] == {}
+    assert not [i for i in w["p_combined"].items if isinstance(i, pg.InfiniteLine)]

@@ -401,6 +401,24 @@ def delta_graph(instance, multiday=None):
     w["app"].exec()
 
 
+def _sync_day_lines(w, day_starts):
+    """Dashed vertical line, labelled with the date, where each day starts.
+    Lines always mirror day_starts, so switching instance swaps them."""
+    lines = w["day_lines"]
+    for date_str in [d for d in lines if d not in day_starts]:
+        w["p_combined"].removeItem(lines.pop(date_str))
+    for date_str, idx in day_starts.items():
+        if date_str in lines:
+            lines[date_str].setValue(float(idx))
+            continue
+        lines[date_str] = pg.InfiniteLine(
+            pos=float(idx), angle=90, movable=False,
+            pen=pg.mkPen(color=(80, 80, 80), width=1, style=QtCore.Qt.PenStyle.DashLine),
+            label=date_str, labelOpts={"position": 0.04, "color": (60, 60, 60)},
+        )
+        w["p_combined"].addItem(lines[date_str])
+
+
 def variant_window(variants, title="Lookback"):
     """
     One combined window plus a dropdown choosing which instance it draws, so
@@ -412,15 +430,18 @@ def variant_window(variants, title="Lookback"):
     combo = QtWidgets.QComboBox()
     combo.addItems(list(variants))
     combo.setCurrentIndex(min(1, len(variants) - 1))
+    w["day_lines"] = {}
 
     def draw():
         label = combo.currentText()
         inst = variants[label]()
         if inst is None or inst.curr_time_idx == 0:
             w["p_combined"].setTitle(f"{label} (loading history...)")
+            _sync_day_lines(w, {})
             return
         w["p_combined"].setTitle(f"{label} State (0..15)")
         render(inst, w)
+        _sync_day_lines(w, inst.day_starts)
 
     combo.currentTextChanged.connect(lambda _: draw())
 
