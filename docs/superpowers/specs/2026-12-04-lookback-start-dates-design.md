@@ -61,3 +61,41 @@ with a comment and blank line. Existing default-lookback tests keep passing.
 
 - Exact label wording.
 - Whether `fold_lookbacks` keeps its name.
+
+---
+
+## Addendum (2026-12-04): draw yesterday in every lookback plot
+
+**Intent.** Folded history shapes the volume profile but draws no rows, so a
+lookback plot shows today's session only. The user wants every lookback plot
+to show yesterday's session followed by today's. The daily (today-only)
+scene is unchanged.
+
+**Approach.** Each window folds all its days except the last (yesterday) as
+stored aggdfs, then replays yesterday's ticks (heatmap rows), then today's.
+This restores what `REPLAY_DAYS = 1` did before `369fff6`, for every window.
+Rejected: replay yesterday once and copy it into each window. A row depends on
+the volume folded before it, which differs per window, so copies would be wrong.
+
+**Design.**
+- `multiday.py`: `start_day(instance, date_str)` resets the cleaner's volume
+  baseline (`volume_traded` is cumulative per day) and records
+  `instance.day_starts[date_str] = instance.curr_time_idx`. `fold_lookbacks`
+  folds `days[:-1]` and replays `days[-1]` through `start_day`. An empty window
+  has no yesterday: today only.
+- Live: `MultiDayFeed.attach` calls `start_day(instance, today)` before it
+  replays the buffered ticks.
+- Notebook: lookback instances call `start_day(inst, END_DATE)` before
+  parsing END_DATE's ticks. The today-only instance doesn't.
+- Graph: the lookback window draws one dashed vertical line, labelled with the
+  date, at each day start of the instance it shows (old `sync_day_lines`
+  style). The lines are redrawn when the dropdown switches instance.
+- The window's total volume is unchanged: yesterday is counted once, now as
+  rows instead of folded.
+
+**Costs.** About 2x heatmap rows per lookback instance, so expect more memory
+(measure peak RSS before and after). Seeding parses about 7.7k extra ticks
+per window in the background thread.
+
+**Test.** `fold_lookbacks` folds all but the last day and replays the last
+with a day start recorded. `start_day` resets the cleaner baseline.
