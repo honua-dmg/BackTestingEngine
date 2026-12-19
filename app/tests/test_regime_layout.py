@@ -29,16 +29,19 @@ def test_flips_by_direction():
     assert flips(z, to=1) == 2 and flips(z, to=-1) == 1
 
 
-def test_nested_events_reads_longer_lookback_at_entry_tick():
-    from backtest.regime_layout import nested_events
-    L, B, T, O = 1, -1, 0, 2
-    z1 = np.array([B, B, T, T, L, T, B], dtype=np.int8)     # entries at ticks 2 (from brown) and 5 (from lime)
-    z2 = np.array([B, B, T, B, B, L, L], dtype=np.int8)
-    d2 = np.array([-5, -5, 0, -3, -3, 4, 4], dtype=float)
-    ev = nested_events('2026-12-15', {1: (z1, np.zeros(7)), 2: (z2, d2)})
-    assert [(e['tick'], e['from'], e['next_zone'], e['next_dist']) for e in ev] == \
-        [(2, 'brown', 'transition', 0.0), (5, 'lime', 'lime', 4.0)]
-    assert abs(ev[0]['base_next_trans'] - 1 / 7) < 1e-9
+def test_nested_events_uses_established_stays_only():
+    from backtest.regime_layout import nested_events, MIN_RUN
+    L, B, T = 1, -1, 0
+    # L x400 | flicker G2 L3 G1 L2 G4 | G x250 | flicker L1 G3 | L x300
+    z1 = np.r_[np.full(400, L), [T]*2, [L]*3, [T], [L]*2, [T]*4, np.full(250, T), [L], [T]*3, np.full(300, L)].astype(np.int8)
+    n = len(z1)
+    z2 = np.full(n, T, dtype=np.int8)
+    d2 = np.zeros(n)
+    ev = nested_events('2026-12-15', {1: (z1, np.zeros(n)), 2: (z2, d2)})
+    assert len(ev) == 1
+    e = ev[0]
+    assert e['from'] == 'lime' and e['tick'] == 408 and e['run_gap'] == 254
+    assert e['settled_next'] == 'lime' and e['next_zone'] == 'transition'
 
 
 def test_gap_trend_and_empty_bins():

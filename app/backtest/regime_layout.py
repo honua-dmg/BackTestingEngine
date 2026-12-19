@@ -189,9 +189,22 @@ def row_zones(inst):
     return zone, dist
 
 
+ZONE_NAME = {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition', OTHER_Z: 'other'}
+
+
+def established_stays(z, min_run=MIN_RUN):
+    """(label, first tick, length) of every stay of at least min_run ticks, in order;
+    shorter stays (boundary flicker) are dropped."""
+    starts = np.r_[0, np.flatnonzero(np.diff(z)) + 1]
+    lens = np.diff(np.r_[starts, len(z)])
+    return [(int(z[s]), int(s), int(n)) for s, n in zip(starts, lens) if n >= min_run]
+
+
 def nested_events(E, zones, near=10):
-    """Each entry into lookback W's transition zone (from lime or brown), with
-    where the LTP sat at that tick in lookback W+1, plus that day's base rates."""
+    """Each established entry into lookback W's transition zone: a 120+ tick stay in
+    lime or brown followed (flicker ignored) by a 120+ tick stay in the transition
+    zone. At the first tick of that transition stay, where the LTP sat in lookback
+    W+1, plus that day's base rates and where price settled after the gap."""
     out = []
     for W in sorted(zones):
         if W == 0 or W + 1 not in zones:
@@ -199,16 +212,17 @@ def nested_events(E, zones, near=10):
         (z, _), (z2, d2) = zones[W], zones[W + 1]
         n = min(len(z), len(z2))
         z, z2, d2 = z[:n], z2[:n], d2[:n]
-        t = np.flatnonzero((z[1:] == TRANS_Z) & np.isin(z[:-1], (LIME_Z, BROWN_Z))) + 1
-        rl = run_lengths(z)
+        stays = established_stays(z)
         base_trans, base_near = (z2 == TRANS_Z).mean(), (np.abs(d2) <= near).mean()
-        for k in t:
-            out.append({'date': E, 'weeks': W, 'tick': int(k),
-                        'held': bool(rl[k - 1] >= MIN_RUN and rl[k] >= MIN_RUN),
-                        'run_before': int(rl[k - 1]), 'run_after': int(rl[k]),
-                        'from': 'lime' if z[k - 1] == LIME_Z else 'brown',
-                        'next_zone': {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition',
-                                      OTHER_Z: 'other'}[int(z2[k])],
+        for i in range(1, len(stays)):
+            (prev, _, prev_n), (cur, k, cur_n) = stays[i - 1], stays[i]
+            if cur != TRANS_Z or prev not in (LIME_Z, BROWN_Z):
+                continue
+            after = ZONE_NAME[stays[i + 1][0]] if i + 1 < len(stays) else 'none'
+            out.append({'date': E, 'weeks': W, 'tick': k,
+                        'from': ZONE_NAME[prev], 'run_before': prev_n, 'run_gap': cur_n,
+                        'settled_next': after,
+                        'next_zone': ZONE_NAME[int(z2[k])],
                         'next_dist': d2[k], 'base_next_trans': base_trans, 'base_next_near': base_near})
     return out
 
