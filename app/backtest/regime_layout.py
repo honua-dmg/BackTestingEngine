@@ -1,0 +1,183 @@
+"""
+Is "lime (5) above, brown (10) below" a lasting property of the lookback
+heatmaps, and does the LTP really stay in one or the other?
+
+For every local trading day E and every lookback N: fold the N trading days
+before E (stored profiles), replay E tick by tick exactly as the lookback
+graph does, and summarise E's rows. One CSV row per (E, N), plus charts.
+
+    cd app && python -m backtest.regime_layout [--workers 8]
+"""
+import argparse
+import glob
+import os
+from multiprocessing import Pool
+
+import numpy as np
+import pandas as pd
+
+from config import EXCHANGE, FILEPATH, STOCKS
+from StockAnalyser import Delta_analysis
+from backtest.simulator import read_tick_csv
+from live.delta_graph import _combined_codes
+from live.multiday import _profile_path, start_day, volume_profile
+
+LOOKBACKS = [0, 5, 10, 20, 40]          # 0 = today only (the daily graph)
+LIME, BROWN = 5, 10
+MIN_TICKS = 1000                        # days with fewer are bad recordings
+MIN_RANGE = 20                          # points; less is a frozen feed (e.g. 2026-11-24)
+OUT_DIR = f"{FILEPATH}/experiments/regime_layout"
+
+
+def tick_path(d):
+    return f"{FILEPATH}/{EXCHANGE}/{STOCKS[0]}/{d}.csv"
+
+
+def day_records(d):
+    # Same order as get_all_tick_data, without its instrument-mapper refresh.
+    df = read_tick_csv(tick_path(d)).sort_values(['timestamp', 'volume_traded'])
+    return df.to_dict('records')
+
+
+def profile(d):
+    """Stored profile, rebuilt from local ticks when missing (cache was cleared)."""
+    path = _profile_path(d)
+    if os.path.exists(path):
+        return pd.read_csv(path)
+    prof = volume_profile(day_records(d))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    prof.to_csv(path, index=False)
+    return prof
+
+
+def runs(mask):
+    """Number of contiguous True runs along the price axis, per row."""
+    m = mask.astype(np.int8)
+    return (np.diff(m, axis=1, prepend=0) == 1).sum(axis=1)
+
+
+def flips(zone):
+    """Side changes in a +1/-1/0 sequence, ignoring 0 (in between)."""
+    z = zone[zone != 0]
+    return int((z[1:] != z[:-1]).sum())
+
+
+def summarise(inst, E, N):
+    rows = int(inst.curr_time_idx)
+    codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
+                            inst.highLow['sell'][:rows], inst.lowHigh['sell'][:rows])
+    lime, brown = codes == LIME, codes == BROWN
+    has_both = lime.any(1) & brown.any(1)
+    cols = np.arange(codes.shape[1])
+    lime_lo = np.where(lime, cols, np.iinfo(np.int32).max).min(1)      # lowest lime bin
+    brown_hi = np.where(brown, cols, -1).max(1)                        # highest brown bin
+    ordered = has_both & (brown_hi < lime_lo)
+
+    ltp = inst.ltpdf[:rows, 0]
+    ltp_col = np.clip(ltp.astype(int) - inst.base_ltp, 0, codes.shape[1] - 1)
+    at_ltp = codes[np.arange(rows), ltp_col]
+    zone = np.where(at_ltp == LIME, 1, np.where(at_ltp == BROWN, -1, 0))
+
+    # Baseline: a band of the same width centred on the window's volume-weighted
+    # price. If the LTP crosses that as rarely, "rarely crosses" is nothing special.
+    prices = inst.base_ltp + cols
+    vol = inst.aggdf_buy + inst.aggdf_sell          # final aggregates: close-of-day VWAP
+    vwap = float((prices * vol).sum() / vol.sum())
+    width = np.where(ordered, lime_lo - brown_hi - 1, np.nan)
+    half = np.nan_to_num(width, nan=np.nanmedian(width) if ordered.any() else 0) / 2
+    vwap_zone = np.where(ltp > vwap + half, 1, np.where(ltp < vwap - half, -1, 0))
+
+    last = rows - 1
+    band_mid = inst.base_ltp + (lime_lo[last] + brown_hi[last]) / 2 if ordered[last] else np.nan
+    close_codes = codes[last][codes[last] != 16]
+    share = lambda c: float((close_codes == c).mean()) if close_codes.size else np.nan
+    return {
+        'date': E, 'N': N, 'rows': rows,
+        'pct_rows_both': has_both.mean() * 100,
+        'pct_ordered': ordered[has_both].mean() * 100 if has_both.any() else np.nan,
+        'lime_runs': runs(lime).mean(), 'brown_runs': runs(brown).mean(),
+        'pct_ltp_lime': (zone == 1).mean() * 100, 'pct_ltp_brown': (zone == -1).mean() * 100,
+        'pct_ltp_mid': (zone == 0).mean() * 100,
+        'flips': flips(zone), 'vwap_band_flips': flips(vwap_zone),
+        'band_width_close': width[last], 'ltp_minus_band_close': ltp[last] - band_mid,
+        'day_range': float(ltp[ltp > 0].max() - ltp[ltp > 0].min()),
+        **{f'share_{c}': share(c) for c in (LIME, BROWN, 8, 2, 0)},
+        **{f'ltp_code_{c}': (at_ltp == c).mean() * 100 for c in range(17)},
+        # LTP in the top/bottom 0 strip: above every lime bin or below every brown bin.
+        'pct_ltp_edge': ((at_ltp == 0) & ((ltp_col > lime_lo) | (ltp_col < np.where(brown_hi < 0, 0, brown_hi)))).mean() * 100,
+    }
+
+
+def run_day(args):
+    i, dates = args
+    E, ticks, out = dates[i], day_records(dates[i]), []
+    for N in LOOKBACKS:
+        if i < N:
+            continue
+        inst = Delta_analysis()
+        hist = [p for p in (profile(d) for d in dates[i - N:i]) if not p.empty]
+        if hist:
+            p = pd.concat(hist, ignore_index=True)
+            inst.add_aggdf(p['ltp'], p['buy'], p['sell'])
+        start_day(inst, E)
+        for t in ticks:
+            inst.parse(t)
+        if inst.curr_time_idx:
+            out.append(summarise(inst, E, N))
+    print(f"[regime_layout] {E} done", flush=True)
+    return out
+
+
+def good_dates():
+    out = []
+    for f in sorted(glob.glob(tick_path('*'))):
+        ltp = pd.read_csv(f, usecols=['last_price'])['last_price']
+        if len(ltp) > MIN_TICKS and ltp.max() - ltp.min() >= MIN_RANGE:
+            out.append(os.path.basename(f)[:10])
+    return out
+
+
+def plot(df):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    df = df.assign(date=pd.to_datetime(df['date']))
+    panels = [
+        ('pct_ordered', '% of rows (with both) where brown is entirely below lime'),
+        ('pct_ltp_mid', '% of the day the LTP is NOT in lime or brown'),
+        ('flips', 'lime↔brown crossings per day'),
+        ('vwap_band_flips', 'baseline: crossings of a same-width band at the window VWAP'),
+    ]
+    fig, axes = plt.subplots(len(panels), 1, figsize=(13, 13), sharex=True)
+    for ax, (col, title) in zip(axes, panels):
+        for N, g in df.groupby('N'):
+            ax.plot(g['date'], g[col].rolling(5, min_periods=1).mean(), lw=2, label=f'N={N}')
+        ax.set_title(title + ' (5-day rolling mean)', fontsize=10)
+        ax.grid(alpha=.2)
+    axes[0].legend(ncol=len(LOOKBACKS), fontsize=8)
+    fig.tight_layout()
+    fig.savefig(f'{OUT_DIR}/regime_layout.png', dpi=110)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--workers', type=int, default=8)
+    ap.add_argument('--limit', type=int, default=0, help='only the last LIMIT days (smoke test)')
+    a = ap.parse_args()
+    dates = good_dates()
+    for d in dates:          # build missing profiles once, serially, before workers read them
+        profile(d)
+    idx = range(len(dates) - a.limit if a.limit else 0, len(dates))
+    with Pool(a.workers) as pool:
+        rows = [r for day in pool.imap(run_day, [(i, dates) for i in idx]) for r in day]
+    os.makedirs(OUT_DIR, exist_ok=True)
+    df = pd.DataFrame(rows)
+    df.to_csv(f'{OUT_DIR}/regime_layout.csv', index=False)
+    plot(df)
+    print(df.groupby('N')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
+                           'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
+    print(f"{len(dates)} good days; wrote {OUT_DIR}/regime_layout.csv and .png")
+
+
+if __name__ == '__main__':
+    main()
