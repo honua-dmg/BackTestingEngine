@@ -164,3 +164,12 @@ def test_pair_table_counts_back_rate_per_pair_state():
     assert same_real['n'] == 3 and abs(same_real['back_rate'] - 200 / 3) < 1e-9
     assert t.loc[(1, 2, 'same', 'fake')]['n'] == 1          # near_real fake ignored
     assert np.isnan(t.loc[(1, 2, 'opposite', 'real')]['back_rate'])
+
+
+def test_pair_table_drops_lookbacks_not_computed_that_day():
+    import pandas as pd
+    from backtest.regime_layout import pair_table
+    bv = pd.DataFrame([dict(date='2026-03-20', weeks=1, side='above', near_real=False, kind='real',
+                            z_1='lime', z_2='lime', z_3='none', z_4='none', outcome_sym='back')])
+    t = pair_table(bv)
+    assert set(t.B) == {2}            # B=3/4 weren't computed: no 'other' cell for them

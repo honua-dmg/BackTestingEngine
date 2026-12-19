@@ -472,7 +472,7 @@ def pair_table(bv):
     d = d.assign(kind=d.kind.str.replace(r'_(up|down)', '', regex=True))
     parts = []
     for B in (w for w in WEEKS if w):
-        x = d[d.weeks != B]
+        x = d[(d.weeks != B) & (d[f'z_{B}'] != 'none')]     # B not computed that day: no information
         parts.append(pd.DataFrame({'A': x.weeks, 'B': B, 'kind': x.kind, 'date': x.date,
                                    'state': [zone_relation(sd, z) for sd, z in zip(x.side, x[f'z_{B}'])],
                                    'o': x.outcome_sym}))

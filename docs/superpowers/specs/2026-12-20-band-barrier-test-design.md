@@ -72,7 +72,10 @@ lookback B puts price in the **same** zone it is coming from vs the
    Measured against the edges frozen at the visit's first tick *(my call:
    frozen vs moving made no difference in the first run, and frozen cannot be
    moved by the edge itself)*. Neither by the close -> unresolved.
-   A random line should land near 50% back.
+   *(Correction after the first run: a random line does not land near 50%. A visit
+   starts within 5 points of the near edge on the outside, so 'back' needs ~10 more
+   and 'in' ~20; a driftless walk gives ~67% back. Fake bands came out ~70%: the fake
+   band, not 50%, is the baseline.)*
 2. **Tag every visit with each other lookback's zone** at its first tick,
    from that lookback's per-tick zones: lime, brown, in band (its transition
    zone), other (edge strips / no ordered band). Relative to the side the
