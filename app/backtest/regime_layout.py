@@ -124,9 +124,58 @@ def week_start(E, weeks):
     return (last_wed - dt.timedelta(weeks=weeks - 1)).isoformat()
 
 
+LIME_Z, BROWN_Z, TRANS_Z, OTHER_Z = 1, -1, 0, 2
+
+
+def row_zones(inst):
+    """Per row: where the LTP sits (lime / brown / transition = strictly between
+    brown's top and lime's bottom / other: edges, unordered, missing colour), and
+    its signed distance in points to the transition band (0 inside, NaN if none)."""
+    rows = int(inst.curr_time_idx)
+    codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
+                            inst.highLow['sell'][:rows], inst.lowHigh['sell'][:rows])
+    cols = np.arange(codes.shape[1])
+    lime, brown = codes == LIME, codes == BROWN
+    ordered = lime.any(1) & brown.any(1)
+    lime_lo = np.where(lime, cols, np.iinfo(np.int32).max).min(1)
+    brown_hi = np.where(brown, cols, -1).max(1)
+    ordered &= brown_hi < lime_lo
+    ltp = inst.ltpdf[:rows, 0]
+    c = np.clip(ltp.astype(int) - inst.base_ltp, 0, codes.shape[1] - 1)
+    at = codes[np.arange(rows), c]
+    zone = np.full(rows, OTHER_Z, dtype=np.int8)
+    zone[ordered & (c > brown_hi) & (c < lime_lo)] = TRANS_Z
+    zone[at == LIME] = LIME_Z
+    zone[at == BROWN] = BROWN_Z
+    dist = np.where(c >= lime_lo, c - lime_lo + 1, np.where(c <= brown_hi, c - brown_hi - 1, 0)).astype(float)
+    dist[~ordered] = np.nan
+    return zone, dist
+
+
+def nested_events(E, zones, near=10):
+    """Each entry into lookback W's transition zone (from lime or brown), with
+    where the LTP sat at that tick in lookback W+1, plus that day's base rates."""
+    out = []
+    for W in sorted(zones):
+        if W == 0 or W + 1 not in zones:
+            continue
+        (z, _), (z2, d2) = zones[W], zones[W + 1]
+        n = min(len(z), len(z2))
+        z, z2, d2 = z[:n], z2[:n], d2[:n]
+        t = np.flatnonzero((z[1:] == TRANS_Z) & np.isin(z[:-1], (LIME_Z, BROWN_Z))) + 1
+        base_trans, base_near = (z2 == TRANS_Z).mean(), (np.abs(d2) <= near).mean()
+        for k in t:
+            out.append({'date': E, 'weeks': W, 'tick': int(k),
+                        'from': 'lime' if z[k - 1] == LIME_Z else 'brown',
+                        'next_zone': {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition',
+                                      OTHER_Z: 'other'}[int(z2[k])],
+                        'next_dist': d2[k], 'base_next_trans': base_trans, 'base_next_near': base_near})
+    return out
+
+
 def run_day(args):
     i, dates = args
-    E, ticks, out = dates[i], day_records(dates[i]), []
+    E, ticks, out, zones = dates[i], day_records(dates[i]), [], {}
     for W in WEEKS:
         start = week_start(E, W) if W else E
         if start < dates[0]:
@@ -143,8 +192,9 @@ def run_day(args):
             inst.parse(t)
         if inst.curr_time_idx:
             out.append({'weeks': W, 'start': start, **summarise(inst, E, N)})
+            zones[W] = row_zones(inst)
     print(f"[regime_layout] {E} done", flush=True)
-    return out
+    return out, nested_events(E, zones)
 
 
 def good_dates():
@@ -223,9 +273,10 @@ def main():
         profile(d)
     idx = range(len(dates) - a.limit if a.limit else 0, len(dates))
     with Pool(a.workers) as pool:
-        rows = [r for day in pool.imap(run_day, [(i, dates) for i in idx]) for r in day]
+        results = list(pool.imap(run_day, [(i, dates) for i in idx]))
     os.makedirs(OUT_DIR, exist_ok=True)
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame([r for rows, _ in results for r in rows])
+    pd.DataFrame([e for _, ev in results for e in ev]).to_csv(f'{OUT_DIR}/nested_events.csv', index=False)
     df.to_csv(f'{OUT_DIR}/regime_layout.csv', index=False)
     plot(df)
     plot_gap(df)
