@@ -124,7 +124,7 @@ def test_start_multiday_labels_feeds_by_start(monkeypatch):
 # --- aggdf folding ---------------------------------------------------------
 
 def _tick(vol, ltp, sell_side):
-    # sell_side: book sits closer to the asks -> cleaner tags 's'
+    # sell_side: lopsided book, so the cleaner sees both sides
     t = {'timestamp': '09:15:00', 'last_price': ltp, 'volume_traded': vol}
     for i in range(1, 6):
         t[f'buy_price_{i}'] = ltp - (3 * i if sell_side else i * 0.1)
@@ -151,8 +151,7 @@ def test_folded_aggdf_gives_same_rows_as_replaying_the_past():
     full = Delta_analysis()  # old way: replay every tick
     for d in days:
         today_start = full.curr_time_idx
-        full.cleaner.last_traded_vol = 0  # volume_traded is cumulative per day
-        full.cleaner.last_ltp = None
+        full.cleaner.new_day()  # volume_traded is cumulative per day
         for t in d:
             full.parse(t)
 

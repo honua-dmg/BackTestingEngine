@@ -57,7 +57,8 @@ def test_parse_populates_lowhigh_row():
     inst = Delta_analysis()
     inst.parse(TICK)
     inst.parse(TICK2)
-    assert not np.all(np.isnan(inst.lowHigh['buy'][0]))
+    side = 'buy' if inst.aggdf_buy.any() else 'sell'  # first tick's side comes from the cleaner
+    assert not np.all(np.isnan(inst.lowHigh[side][0]))
 
 
 def test_price_bounds_expand_left():

@@ -168,8 +168,7 @@ def start_day(instance, date_str):
     Mark where date_str's rows begin. volume_traded is cumulative per day, so
     the cleaner's baseline resets at every day boundary.
     """
-    instance.cleaner.last_traded_vol = 0
-    instance.cleaner.last_ltp = None
+    instance.cleaner.new_day()
     instance.day_starts[date_str] = instance.curr_time_idx
 
 
