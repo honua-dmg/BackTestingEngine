@@ -134,3 +134,14 @@ def test_near_real_and_edge_near():
     assert near_real(0, 205.0, bands) is False      # 25 above band 2's top
     assert edge_near(0, 124.0, bands, exclude=2) is True    # band 1 top 4 away
     assert edge_near(0, 150.0, bands, exclude=1) is False   # inside band 2, but no edge within 5
+
+
+def test_outcome_sym_and_zone_relation():
+    from backtest.regime_layout import scan_visits, zone_relation
+    bot, top = np.full(4, 100.), np.full(4, 120.)
+    assert scan_visits(np.array([140., 124., 104., 104.]), bot, top)[0]['outcome_sym'] == 'in'
+    assert scan_visits(np.array([140., 124., 136., 136.]), bot, top)[0]['outcome_sym'] == 'back'
+    assert scan_visits(np.array([80., 96., 85., 85.]), bot, top)[0]['outcome_sym'] == 'back'
+    assert zone_relation('above', 'lime') == 'same' and zone_relation('above', 'brown') == 'opposite'
+    assert zone_relation('below', 'lime') == 'opposite' and zone_relation('below', 'transition') == 'in_band'
+    assert zone_relation('below', 'none') == 'other'

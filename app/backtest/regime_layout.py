@@ -222,6 +222,28 @@ def _outcome(ltp, start, side, lo, hi, touch, turn):
     return 'unresolved'
 
 
+def _outcome_sym(ltp, start, side, lo, hi, turn):
+    """Symmetric: `turn` back out past the near edge ('back') or `turn` into the band
+    past it ('in'), whichever first, against fixed edges; a random line is ~50/50."""
+    edge = hi if side == 'above' else lo
+    sign = 1 if side == 'above' else -1        # +: away from the band on the visit's side
+    for p in ltp[start:]:
+        if sign * (p - edge) >= turn:
+            return 'back'
+        if sign * (edge - p) >= turn:
+            return 'in'
+    return 'unresolved'
+
+
+def zone_relation(side, zone):
+    """Lookback B's zone relative to the side a visit to A's band comes from."""
+    if zone == 'transition':
+        return 'in_band'
+    if zone in ('lime', 'brown'):
+        return 'same' if (zone == 'lime') == (side == 'above') else 'opposite'
+    return 'other'
+
+
 def scan_visits(ltp, bot, top, touch=TOUCH, turn=TURN):
     """Visits to a moving band and how each ended. A visit starts when price, having
     been more than `touch` outside, comes within `touch` of the near edge (or past it).
@@ -238,7 +260,8 @@ def scan_visits(ltp, bot, top, touch=TOUCH, turn=TURN):
         if v is None:
             if armed == 'above' and p <= hi + touch or armed == 'below' and p >= lo - touch:
                 v = {'tick': t, 'side': armed, 'max_depth': 0.0,
-                     'outcome_frozen': _outcome(ltp, t, armed, lo, hi, touch, turn)}
+                     'outcome_frozen': _outcome(ltp, t, armed, lo, hi, touch, turn),
+                     'outcome_sym': _outcome_sym(ltp, t, armed, lo, hi, turn)}
             else:
                 armed = 'above' if p > hi + touch else 'below' if p < lo - touch else armed
                 continue
