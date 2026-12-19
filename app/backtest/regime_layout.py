@@ -59,10 +59,14 @@ def runs(mask):
     return (np.diff(m, axis=1, prepend=0) == 1).sum(axis=1)
 
 
-def flips(zone):
-    """Side changes in a +1/-1/0 sequence, ignoring 0 (in between)."""
+def flips(zone, to=None):
+    """Side changes in a +1/-1/0 sequence, ignoring 0 (in between).
+    to=+1 counts only arrivals on +1 (brown -> lime), to=-1 only lime -> brown."""
     z = zone[zone != 0]
-    return int((z[1:] != z[:-1]).sum())
+    changed = z[1:] != z[:-1]
+    if to is not None:
+        changed &= z[1:] == to
+    return int(changed.sum())
 
 
 def summarise(inst, E, N):
@@ -102,6 +106,7 @@ def summarise(inst, E, N):
         'pct_ltp_lime': (zone == 1).mean() * 100, 'pct_ltp_brown': (zone == -1).mean() * 100,
         'pct_ltp_mid': (zone == 0).mean() * 100,
         'flips': flips(zone), 'vwap_band_flips': flips(vwap_zone),
+        'brown_to_lime': flips(zone, to=1), 'lime_to_brown': flips(zone, to=-1),
         'band_width_close': width[last], 'ltp_minus_band_close': ltp[last] - band_mid,
         'day_range': float(ltp[ltp > 0].max() - ltp[ltp > 0].min()),
         **{f'share_{c}': share(c) for c in (LIME, BROWN, 8, 2, 0)},

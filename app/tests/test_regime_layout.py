@@ -22,3 +22,8 @@ def test_week_start_counts_wednesdays_strictly_before():
     assert week_start('2026-12-16', 1) == '2026-12-09'   # Wed -> the one before
     assert week_start('2026-12-17', 1) == '2026-12-16'   # Thu -> yesterday
     assert week_start('2026-12-15', 4) == '2026-11-18'
+
+
+def test_flips_by_direction():
+    z = np.array([-1, 0, 1, 1, 0, -1, 0, 0, 1])   # brown->lime, lime->brown, brown->lime
+    assert flips(z, to=1) == 2 and flips(z, to=-1) == 1
