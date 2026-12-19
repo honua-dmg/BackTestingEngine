@@ -56,3 +56,36 @@ against bands placed at meaningless prices.
 
 ## Left to the builder
 Where in `regime_layout.py` the visit scan lives; plotting is optional.
+
+## Addendum: reaction by the other lookbacks' zone, pair by pair
+
+### Why
+"Other lookbacks show nothing" still carries information: each one says which
+zone price is in. Price may react differently at lookback A's band when
+lookback B puts price in the **same** zone it is coming from vs the
+**opposite** one. (user)
+
+### Changes
+1. **Fair outcome** (fixes the saturation found in the first run): from the
+   visit's first tick, does price go 15 points back out past the near edge
+   (*back*) before it goes 15 points into the band past the near edge (*in*)?
+   Measured against the edges frozen at the visit's first tick *(my call:
+   frozen vs moving made no difference in the first run, and frozen cannot be
+   moved by the edge itself)*. Neither by the close -> unresolved.
+   A random line should land near 50% back.
+2. **Tag every visit with each other lookback's zone** at its first tick,
+   from that lookback's per-tick zones: lime, brown, in band (its transition
+   zone), other (edge strips / no ordered band). Relative to the side the
+   visit comes from: from above (A's lime) -> B lime = **same**, B brown =
+   **opposite**; from below the reverse. *(my call: in band and other kept as
+   their own states, not folded in)*
+3. **Pair by pair** *(user)*: for every ordered pair (A, B), A != B, of the
+   four lookbacks (12 pairs) x state (same / opposite / in band / other):
+   real vs fake visits, days, back rate = back / (back + in), with a 95%
+   interval (+/- 1.96 * sqrt(p(1-p)/n)) so small cells read as small.
+4. Fake bands get the same tags (B's real zones at the visit tick); fakes
+   near a real band stay excluded.
+
+### Output
+`band_visits.csv` gains `outcome_sym` and `z_1`..`z_4` (zone of each lookback
+at the visit's first tick); a pair table `pair_zones.csv` and printed summary.
