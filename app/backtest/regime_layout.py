@@ -189,6 +189,57 @@ def row_zones(inst):
     return zone, dist
 
 
+TURN, TOUCH = 15, 5     # band barrier test: points back = a turn; within this = a touch
+
+
+def band_edges(inst):
+    """(bottom, top) of the transition band per row, in price: brown's top edge and
+    lime's bottom edge. NaN where either colour is missing or brown isn't below lime."""
+    rows = int(inst.curr_time_idx)
+    codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
+                            inst.highLow['sell'][:rows], inst.lowHigh['sell'][:rows])
+    cols = np.arange(codes.shape[1])
+    lime, brown = codes == LIME, codes == BROWN
+    lime_lo = np.where(lime, cols, np.iinfo(np.int32).max).min(1)
+    brown_hi = np.where(brown, cols, -1).max(1)
+    ok = lime.any(1) & brown.any(1) & (brown_hi < lime_lo)
+    bot = np.where(ok, inst.base_ltp + brown_hi, np.nan).astype(float)
+    top = np.where(ok, inst.base_ltp + lime_lo, np.nan).astype(float)
+    return bot, top
+
+
+def scan_visits(ltp, bot, top, touch=TOUCH, turn=TURN):
+    """Visits to a moving band and how each ended. A visit starts when price, having
+    been more than `touch` outside, comes within `touch` of the near edge (or past it).
+    It ends when price is `turn` beyond the near edge (edge_rejection if it never got
+    more than `touch` inside, else stall_return) or `turn` beyond the far edge
+    (pass_through); still open at the end -> unresolved. NaN-band ticks are skipped."""
+    out, armed, v = [], None, None
+    for t in range(len(ltp)):
+        lo, hi, p = bot[t], top[t], ltp[t]
+        if np.isnan(lo) or np.isnan(hi):
+            continue
+        if v is None:
+            if armed == 'above' and p <= hi + touch or armed == 'below' and p >= lo - touch:
+                v = {'tick': t, 'side': armed, 'max_depth': 0.0}
+            else:
+                armed = 'above' if p > hi + touch else 'below' if p < lo - touch else armed
+                continue
+        above = v['side'] == 'above'
+        v['max_depth'] = max(v['max_depth'], (hi - p) if above else (p - lo))
+        back = p >= hi + turn if above else p <= lo - turn
+        through = p <= lo - turn if above else p >= hi + turn
+        if back or through:
+            v['outcome'] = ('edge_rejection' if v['max_depth'] <= touch else 'stall_return') if back else 'pass_through'
+            v['ticks'] = t - v['tick']
+            out.append(v)
+            v, armed = None, 'above' if p > hi else 'below'
+    if v is not None:
+        v['outcome'], v['ticks'] = 'unresolved', len(ltp) - 1 - v['tick']
+        out.append(v)
+    return out
+
+
 ZONE_NAME = {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition', OTHER_Z: 'other'}
 
 

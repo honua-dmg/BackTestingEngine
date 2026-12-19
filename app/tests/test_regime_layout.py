@@ -59,3 +59,39 @@ def test_flips_ignore_visits_shorter_than_min_run():
     assert flips(z, to=1, min_run=120) == 1         # held: only the 300-tick stay
     assert flips(z, to=-1, min_run=120) == 0
     assert run_lengths(np.array([3, 3, 0, 0, 0, 3])).tolist() == [2, 2, 3, 3, 3, 1]
+
+
+def _flat(n, lo=100.0, hi=120.0):
+    return np.full(n, lo), np.full(n, hi)
+
+
+def test_scan_visits_outcomes():
+    from backtest.regime_layout import scan_visits
+    bot, top = _flat(6)
+    # from above: touch 124, back to 136 -> edge rejection
+    v = scan_visits(np.array([140., 124., 130., 136., 136., 136.]), bot, top)
+    assert [(x['side'], x['outcome']) for x in v] == [('above', 'edge_rejection')]
+    # from above: into 110 (10 deep), back out to 135 -> stall then return
+    v = scan_visits(np.array([140., 118., 110., 125., 135., 135.]), bot, top)
+    assert v[0]['outcome'] == 'stall_return' and v[0]['max_depth'] == 10
+    # from below: through to 136 -> pass-through
+    v = scan_visits(np.array([80., 96., 110., 125., 136., 136.]), bot, top)
+    assert [(x['side'], x['outcome']) for x in v] == [('below', 'pass_through')]
+    # touched, never resolves -> unresolved
+    v = scan_visits(np.array([140., 123., 126., 126., 126., 126.]), bot, top)
+    assert v[0]['outcome'] == 'unresolved'
+
+
+def test_scan_visits_review_focus():
+    from backtest.regime_layout import scan_visits
+    bot, top = _flat(7)
+    bot[2] = top[2] = np.nan                        # band missing mid-visit: skipped
+    v = scan_visits(np.array([140., 124., 100., 136., 136., 136., 136.]), bot, top)
+    assert v[0]['outcome'] == 'edge_rejection'
+    bot, top = _flat(5)                             # opens inside: no visit until >5 outside
+    assert scan_visits(np.array([110., 112., 123., 110., 112.]), bot, top) == []
+    bot, top = _flat(4)                             # gap straight through in one tick
+    v = scan_visits(np.array([140., 80., 80., 80.]), bot, top)
+    assert [(x['side'], x['outcome']) for x in v] == [('above', 'pass_through')]
+    bot, top = np.array([100., 105., 110.]), np.array([120., 125., 131.])   # band drifts onto LTP
+    assert scan_visits(np.array([128., 128., 128.]), bot, top)[0]['side'] == 'above'
