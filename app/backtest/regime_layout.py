@@ -107,7 +107,8 @@ def summarise(inst, E, N):
         'pct_ltp_mid': (zone == 0).mean() * 100,
         'flips': flips(zone), 'vwap_band_flips': flips(vwap_zone),
         'brown_to_lime': flips(zone, to=1), 'lime_to_brown': flips(zone, to=-1),
-        'band_width_close': width[last], 'ltp_minus_band_close': ltp[last] - band_mid,
+        'band_width_close': width[last],
+        'band_width_med': float(np.nanmedian(width)) if ordered.any() else np.nan, 'ltp_minus_band_close': ltp[last] - band_mid,
         'day_range': float(ltp[ltp > 0].max() - ltp[ltp > 0].min()),
         **{f'share_{c}': share(c) for c in (LIME, BROWN, 8, 2, 0)},
         **{f'ltp_code_{c}': (at_ltp == c).mean() * 100 for c in range(17)},
@@ -178,6 +179,40 @@ def plot(df):
     fig.savefig(f'{OUT_DIR}/regime_layout.png', dpi=110)
 
 
+def plot_gap(df):
+    """Transition-gap width vs brown->lime crossings, one column per Wednesday lookback.
+    Only days the LTP spent time in brown: elsewhere a crossing was never possible."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    weeks = [w for w in WEEKS if w]
+    fig, axes = plt.subplots(2, len(weeks), figsize=(16, 8), sharex=True, sharey='row')
+    edges = np.array([0, 15, 30, 45, 60, 90, 120, 200])
+    for col, W in enumerate(weeks):
+        d = df[(df.weeks == W) & (df.pct_ltp_brown > 0)].dropna(subset=['band_width_med'])
+        x, y = d.band_width_med.clip(upper=edges[-1] - 1), d.brown_to_lime
+        top, bot = axes[0, col], axes[1, col]
+        top.scatter(x, y, s=14, alpha=.6, color='#1f4e9c', lw=0)
+        top.set_yscale('symlog', linthresh=1)
+        top.set_title(f'{W}-week lookback  (n={len(d)} days)', fontsize=10)
+        b = pd.cut(x, edges)
+        g = d.assign(bin=b).groupby('bin', observed=True)
+        mid = [iv.mid for iv in g.size().index]
+        pct = g.brown_to_lime.apply(lambda s: (s > 0).mean() * 100)
+        bot.bar(mid, pct, width=np.diff(edges)[:len(mid)] * .9, color='#1f4e9c', alpha=.8)
+        for m, v, n in zip(mid, pct, g.size()):
+            bot.text(m, v + 2, f'{v:.0f}%\nn={n}', ha='center', fontsize=7)
+        for a in (top, bot):
+            a.grid(alpha=.2)
+        bot.set_xlabel("day's median gap, brown top → lime bottom (pts)")
+    axes[0, 0].set_ylabel('brown→lime crossings that day')
+    axes[1, 0].set_ylabel('% of days with ≥1 brown→lime')
+    axes[1, 0].set_ylim(0, 110)
+    fig.suptitle('Transition gap width vs brown→lime crossings (days the LTP was in brown and the bands were ordered)')
+    fig.tight_layout()
+    fig.savefig(f'{OUT_DIR}/gap_vs_crossings.png', dpi=110)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=8)
@@ -193,6 +228,7 @@ def main():
     df = pd.DataFrame(rows)
     df.to_csv(f'{OUT_DIR}/regime_layout.csv', index=False)
     plot(df)
+    plot_gap(df)
     print(df.groupby('weeks')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
                            'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
     print(f"{len(dates)} good days; wrote {OUT_DIR}/regime_layout.csv and .png")
