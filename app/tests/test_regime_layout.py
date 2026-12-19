@@ -39,3 +39,11 @@ def test_nested_events_reads_longer_lookback_at_entry_tick():
     assert [(e['tick'], e['from'], e['next_zone'], e['next_dist']) for e in ev] == \
         [(2, 'brown', 'transition', 0.0), (5, 'lime', 'lime', 4.0)]
     assert abs(ev[0]['base_next_trans'] - 1 / 7) < 1e-9
+
+
+def test_gap_trend_and_empty_bins():
+    from backtest.regime_layout import gap_trend, empty_bins
+    w = np.r_[np.full(5, np.nan), np.linspace(60, 20, 100)]
+    g = gap_trend(w)
+    assert g['gap_first'] > 55 and g['gap_last'] < 25 and g['gap_time_corr'] < -0.99
+    assert empty_bins(np.array([0, 3, 0, 0, 2, 1, 0])) == 2

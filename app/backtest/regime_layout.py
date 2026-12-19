@@ -69,6 +69,25 @@ def flips(zone, to=None):
     return int(changed.sum())
 
 
+def gap_trend(width):
+    """Gap width in the first and last tenth of the day (ordered rows only), and the
+    rank correlation of width with time: < 0 means the gap narrows through the day."""
+    ok = np.flatnonzero(~np.isnan(width))
+    if ok.size < 20:
+        return {'gap_first': np.nan, 'gap_last': np.nan, 'gap_time_corr': np.nan}
+    k = max(1, ok.size // 10)
+    w = width[ok]
+    rank = lambda v: np.argsort(np.argsort(v, kind='stable'), kind='stable')
+    corr = np.corrcoef(rank(ok), rank(w))[0, 1] if w.std() > 0 else 0.0
+    return {'gap_first': float(np.median(w[:k])), 'gap_last': float(np.median(w[-k:])), 'gap_time_corr': float(corr)}
+
+
+def empty_bins(arr):
+    """Price levels with no volume between this side's lowest and highest traded price."""
+    nz = np.flatnonzero(arr > 0)
+    return int((arr[nz[0]:nz[-1] + 1] == 0).sum()) if nz.size else 0
+
+
 def summarise(inst, E, N):
     rows = int(inst.curr_time_idx)
     codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
@@ -108,7 +127,9 @@ def summarise(inst, E, N):
         'flips': flips(zone), 'vwap_band_flips': flips(vwap_zone),
         'brown_to_lime': flips(zone, to=1), 'lime_to_brown': flips(zone, to=-1),
         'band_width_close': width[last],
-        'band_width_med': float(np.nanmedian(width)) if ordered.any() else np.nan, 'ltp_minus_band_close': ltp[last] - band_mid,
+        'band_width_med': float(np.nanmedian(width)) if ordered.any() else np.nan,
+        **gap_trend(width),
+        **{f'empty_{k}': empty_bins(arr) for k, arr in (('buy', inst.aggdf_buy), ('sell', inst.aggdf_sell))}, 'ltp_minus_band_close': ltp[last] - band_mid,
         'day_range': float(ltp[ltp > 0].max() - ltp[ltp > 0].min()),
         **{f'share_{c}': share(c) for c in (LIME, BROWN, 8, 2, 0)},
         **{f'ltp_code_{c}': (at_ltp == c).mean() * 100 for c in range(17)},
