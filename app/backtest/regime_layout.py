@@ -205,6 +205,7 @@ def nested_events(E, zones, near=10):
         for k in t:
             out.append({'date': E, 'weeks': W, 'tick': int(k),
                         'held': bool(rl[k - 1] >= MIN_RUN and rl[k] >= MIN_RUN),
+                        'run_before': int(rl[k - 1]), 'run_after': int(rl[k]),
                         'from': 'lime' if z[k - 1] == LIME_Z else 'brown',
                         'next_zone': {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition',
                                       OTHER_Z: 'other'}[int(z2[k])],
