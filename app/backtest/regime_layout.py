@@ -2,13 +2,14 @@
 Is "lime (5) above, brown (10) below" a lasting property of the lookback
 heatmaps, and does the LTP really stay in one or the other?
 
-For every local trading day E and every lookback N: fold the N trading days
-before E (stored profiles), replay E tick by tick exactly as the lookback
+For every local trading day E and every lookback (1-4 Wednesdays back): fold the trading days
+from that Wednesday up to E (stored profiles), replay E tick by tick exactly as the lookback
 graph does, and summarise E's rows. One CSV row per (E, N), plus charts.
 
     cd app && python -m backtest.regime_layout [--workers 8]
 """
 import argparse
+import datetime as dt
 import glob
 import os
 from multiprocessing import Pool
@@ -22,7 +23,9 @@ from backtest.simulator import read_tick_csv
 from live.delta_graph import _combined_codes
 from live.multiday import _profile_path, start_day, volume_profile
 
-LOOKBACKS = [0, 5, 10, 20, 40]          # 0 = today only (the daily graph)
+# Lookbacks start on Wednesdays: 1 = since the last Wednesday before E,
+# 2 = the Wednesday before that, ... 0 = today only (the daily graph).
+WEEKS = [0, 1, 2, 3, 4]
 LIME, BROWN = 5, 10
 MIN_TICKS = 1000                        # days with fewer are bad recordings
 MIN_RANGE = 20                          # points; less is a frozen feed (e.g. 2026-11-24)
@@ -108,14 +111,24 @@ def summarise(inst, E, N):
     }
 
 
+def week_start(E, weeks):
+    """The weeks-th Wednesday strictly before E (E a Wednesday -> the one a week back)."""
+    e = dt.date.fromisoformat(E)
+    last_wed = e - dt.timedelta(days=(e.weekday() - 2) % 7 or 7)
+    return (last_wed - dt.timedelta(weeks=weeks - 1)).isoformat()
+
+
 def run_day(args):
     i, dates = args
     E, ticks, out = dates[i], day_records(dates[i]), []
-    for N in LOOKBACKS:
-        if i < N:
-            continue
+    for W in WEEKS:
+        start = week_start(E, W) if W else E
+        if start < dates[0]:
+            continue        # not enough recorded history for this lookback
+        days = [d for d in dates[:i] if d >= start]
+        N = len(days)
         inst = Delta_analysis()
-        hist = [p for p in (profile(d) for d in dates[i - N:i]) if not p.empty]
+        hist = [p for p in (profile(d) for d in days) if not p.empty]
         if hist:
             p = pd.concat(hist, ignore_index=True)
             inst.add_aggdf(p['ltp'], p['buy'], p['sell'])
@@ -123,7 +136,7 @@ def run_day(args):
         for t in ticks:
             inst.parse(t)
         if inst.curr_time_idx:
-            out.append(summarise(inst, E, N))
+            out.append({'weeks': W, 'start': start, **summarise(inst, E, N)})
     print(f"[regime_layout] {E} done", flush=True)
     return out
 
@@ -150,11 +163,12 @@ def plot(df):
     ]
     fig, axes = plt.subplots(len(panels), 1, figsize=(13, 13), sharex=True)
     for ax, (col, title) in zip(axes, panels):
-        for N, g in df.groupby('N'):
-            ax.plot(g['date'], g[col].rolling(5, min_periods=1).mean(), lw=2, label=f'N={N}')
+        for W, g in df.groupby('weeks'):
+            ax.plot(g['date'], g[col].rolling(5, min_periods=1).mean(), lw=2,
+                    label='today only' if W == 0 else f'{W} wk')
         ax.set_title(title + ' (5-day rolling mean)', fontsize=10)
         ax.grid(alpha=.2)
-    axes[0].legend(ncol=len(LOOKBACKS), fontsize=8)
+    axes[0].legend(ncol=len(WEEKS), fontsize=8)
     fig.tight_layout()
     fig.savefig(f'{OUT_DIR}/regime_layout.png', dpi=110)
 
@@ -174,7 +188,7 @@ def main():
     df = pd.DataFrame(rows)
     df.to_csv(f'{OUT_DIR}/regime_layout.csv', index=False)
     plot(df)
-    print(df.groupby('N')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
+    print(df.groupby('weeks')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
                            'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
     print(f"{len(dates)} good days; wrote {OUT_DIR}/regime_layout.csv and .png")
 

@@ -14,3 +14,11 @@ def test_runs_counts_contiguous_bands_per_row():
 def test_flips_ignores_time_in_between():
     assert flips(np.array([1, 0, 0, 1, 0, -1, -1, 0, 1])) == 2
     assert flips(np.array([0, 0, 1, 1])) == 0
+
+
+def test_week_start_counts_wednesdays_strictly_before():
+    from backtest.regime_layout import week_start
+    assert week_start('2026-12-15', 1) == '2026-12-09'   # Tue -> last Wed
+    assert week_start('2026-12-16', 1) == '2026-12-09'   # Wed -> the one before
+    assert week_start('2026-12-17', 1) == '2026-12-16'   # Thu -> yesterday
+    assert week_start('2026-12-15', 4) == '2026-11-18'
