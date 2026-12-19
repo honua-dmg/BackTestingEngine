@@ -308,8 +308,10 @@ def edge_near(t, ltp, bands, exclude):
                for W, (b, tp) in bands.items())
 
 
-def band_visits(E, ltp, bands):
-    """Visits to each lookback's real band and to two fake copies (shifted up/down)."""
+def band_visits(E, ltp, bands, zones=None):
+    """Visits to each lookback's real band and to two fake copies (shifted up/down),
+    tagged with every lookback's zone at the visit's first tick (z_1..z_4)."""
+    zones = zones or {}
     out = []
     for W, (bot, top) in bands.items():
         n = min(len(ltp), len(bot))
@@ -325,7 +327,9 @@ def band_visits(E, ltp, bands):
                             'shared': is_shared(t, p, bands, exclude=W),
                             'edge_near': edge_near(t, p, bands, exclude=W),
                             'near_real': kind != 'real' and near_real(t, p, bands),
-                            'n_bands': len(bands), **v})
+                            'n_bands': len(bands), **v,
+                            **{f'z_{B}': ZONE_NAME[int(zones[B][t])] if B in zones and t < len(zones[B]) else 'none'
+                               for B in WEEKS if B}})
     return out
 
 
@@ -391,7 +395,7 @@ def run_day(args):
                 bands[W] = band_edges(inst)
                 ltp = inst.ltpdf[:inst.curr_time_idx, 0].copy()
     print(f"[regime_layout] {E} done", flush=True)
-    visits = band_visits(E, ltp, bands) if ltp is not None else []
+    visits = band_visits(E, ltp, bands, {W: zones[W][0] for W in bands}) if ltp is not None else []
     return out, nested_events(E, zones, min_run=min_run), visits
 
 
@@ -461,6 +465,27 @@ def plot_gap(df, out):
     fig.savefig(f'{out}/gap_vs_crossings.png', dpi=110)
 
 
+def pair_table(bv):
+    """Symmetric back rate at lookback A's band, split by lookback B's zone relative to
+    the side the visit came from, real vs fake (fakes near a real band dropped)."""
+    d = bv[(bv.kind == 'real') | ~bv.near_real.astype(bool)]
+    d = d.assign(kind=d.kind.str.replace(r'_(up|down)', '', regex=True))
+    parts = []
+    for B in (w for w in WEEKS if w):
+        x = d[d.weeks != B]
+        parts.append(pd.DataFrame({'A': x.weeks, 'B': B, 'kind': x.kind, 'date': x.date,
+                                   'state': [zone_relation(sd, z) for sd, z in zip(x.side, x[f'z_{B}'])],
+                                   'o': x.outcome_sym}))
+    long = pd.concat(parts, ignore_index=True)
+    rows = []
+    for (A, B, state, kind), g in long.groupby(['A', 'B', 'state', 'kind']):
+        back, n = int((g.o == 'back').sum()), int(g.o.isin(['back', 'in']).sum())
+        p = back / n if n else np.nan
+        rows.append({'A': A, 'B': B, 'state': state, 'kind': kind, 'n': n, 'days': g.date.nunique(),
+                     'back_rate': p * 100, 'ci': 1.96 * np.sqrt(p * (1 - p) / n) * 100 if n else np.nan})
+    return pd.DataFrame(rows)
+
+
 def visit_summary(bv, by='shared'):
     """Per lookback x real/fake x solo/shared: visits, days, outcome shares, return
     rate (moving edges) and return rate against edges frozen at the visit's start.
@@ -504,6 +529,11 @@ def main():
     print(df.groupby('weeks')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
                            'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
     if len(bv):
+        pt = pair_table(bv)
+        pt.to_csv(f'{out}/pair_zones.csv', index=False)
+        cell = pt.assign(txt=[f"{r:.0f}±{c:.0f} (n={n})" if n else '-' for r, c, n in zip(pt.back_rate, pt.ci, pt.n)])
+        print('\n-- symmetric back rate at A\'s band by B\'s zone (real | fake) --')
+        print(cell.pivot_table(index=['A', 'B'], columns=['state', 'kind'], values='txt', aggfunc='first').to_string())
         for by in ('shared', 'edge_near'):
             print(f'\n-- solo/shared by {by} --')
             print(visit_summary(bv, by).to_string(index=False))

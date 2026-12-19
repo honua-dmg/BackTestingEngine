@@ -145,3 +145,22 @@ def test_outcome_sym_and_zone_relation():
     assert zone_relation('above', 'lime') == 'same' and zone_relation('above', 'brown') == 'opposite'
     assert zone_relation('below', 'lime') == 'opposite' and zone_relation('below', 'transition') == 'in_band'
     assert zone_relation('below', 'none') == 'other'
+
+
+def test_pair_table_counts_back_rate_per_pair_state():
+    import pandas as pd
+    from backtest.regime_layout import pair_table
+    row = dict(date='2026-12-15', weeks=1, side='above', near_real=False, z_1='lime', z_3='none', z_4='none')
+    bv = pd.DataFrame([
+        {**row, 'kind': 'real', 'z_2': 'lime', 'outcome_sym': 'back'},
+        {**row, 'kind': 'real', 'z_2': 'lime', 'outcome_sym': 'in'},
+        {**row, 'kind': 'real', 'z_2': 'lime', 'outcome_sym': 'back'},
+        {**row, 'kind': 'real', 'z_2': 'brown', 'outcome_sym': 'unresolved'},
+        {**row, 'kind': 'fake_up', 'z_2': 'lime', 'outcome_sym': 'in'},
+        {**row, 'kind': 'fake_up', 'z_2': 'lime', 'outcome_sym': 'back', 'near_real': True},
+    ])
+    t = pair_table(bv).set_index(['A', 'B', 'state', 'kind'])
+    same_real = t.loc[(1, 2, 'same', 'real')]
+    assert same_real['n'] == 3 and abs(same_real['back_rate'] - 200 / 3) < 1e-9
+    assert t.loc[(1, 2, 'same', 'fake')]['n'] == 1          # near_real fake ignored
+    assert np.isnan(t.loc[(1, 2, 'opposite', 'real')]['back_rate'])
