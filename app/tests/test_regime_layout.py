@@ -105,3 +105,32 @@ def test_fake_offset_and_shared():
     bands = {1: (np.array([100.]), np.array([120.])), 3: (np.array([200.]), np.array([220.]))}
     assert is_shared(0, 124.0, bands, exclude=3) is True
     assert is_shared(0, 124.0, bands, exclude=1) is False
+
+
+def test_scan_visits_frozen_edges_ignore_band_moving_away():
+    from backtest.regime_layout import scan_visits
+    ltp = np.array([140., 124., 124., 124.])
+    bot, top = np.array([100., 100., 88., 88.]), np.array([120., 120., 108., 108.])
+    v = scan_visits(ltp, bot, top)[0]
+    assert v['outcome'] == 'edge_rejection'          # edge moved 12 down under a flat price
+    assert v['outcome_frozen'] == 'unresolved'       # judged against the first tick's edges
+
+
+def test_outcome_frozen_belongs_to_the_same_visit():
+    from backtest.regime_layout import scan_visits
+    # moving edges resolve visit 1 at tick 2 and see a 2nd visit at tick 6; with
+    # frozen edges visit 1 would run on to tick 7, so a separate frozen scan misaligns
+    ltp = np.array([140., 124., 124., 124., 130., 130., 124., 140.])
+    top = np.array([120., 120., 108., 108., 120., 120., 120., 120.])
+    v = scan_visits(ltp, top - 20, top)
+    assert [x['tick'] for x in v] == [1, 6]
+    assert [x['outcome_frozen'] for x in v] == ['edge_rejection', 'edge_rejection']
+
+
+def test_near_real_and_edge_near():
+    from backtest.regime_layout import near_real, edge_near
+    bands = {1: (np.array([100.]), np.array([120.])), 2: (np.array([60.]), np.array([180.]))}
+    assert near_real(0, 135.0, bands) is True       # 15 above band 1's top: within TOUCH + TURN
+    assert near_real(0, 205.0, bands) is False      # 25 above band 2's top
+    assert edge_near(0, 124.0, bands, exclude=2) is True    # band 1 top 4 away
+    assert edge_near(0, 150.0, bands, exclude=1) is False   # inside band 2, but no edge within 5

@@ -209,12 +209,27 @@ def band_edges(inst):
     return bot, top
 
 
+def _outcome(ltp, start, side, lo, hi, touch, turn):
+    """How a visit from `side` starting at `start` ends against fixed edges lo/hi."""
+    depth = 0.0
+    for p in ltp[start:]:
+        above = side == 'above'
+        depth = max(depth, (hi - p) if above else (p - lo))
+        if (p >= hi + turn) if above else (p <= lo - turn):
+            return 'edge_rejection' if depth <= touch else 'stall_return'
+        if (p <= lo - turn) if above else (p >= hi + turn):
+            return 'pass_through'
+    return 'unresolved'
+
+
 def scan_visits(ltp, bot, top, touch=TOUCH, turn=TURN):
     """Visits to a moving band and how each ended. A visit starts when price, having
     been more than `touch` outside, comes within `touch` of the near edge (or past it).
     It ends when price is `turn` beyond the near edge (edge_rejection if it never got
     more than `touch` inside, else stall_return) or `turn` beyond the far edge
-    (pass_through); still open at the end -> unresolved. NaN-band ticks are skipped."""
+    (pass_through); still open at the end -> unresolved. NaN-band ticks are skipped.
+    outcome_frozen judges the same visit against the edges at its first tick, so an
+    edge moving under a still price can't count as a turn."""
     out, armed, v = [], None, None
     for t in range(len(ltp)):
         lo, hi, p = bot[t], top[t], ltp[t]
@@ -222,7 +237,8 @@ def scan_visits(ltp, bot, top, touch=TOUCH, turn=TURN):
             continue
         if v is None:
             if armed == 'above' and p <= hi + touch or armed == 'below' and p >= lo - touch:
-                v = {'tick': t, 'side': armed, 'max_depth': 0.0}
+                v = {'tick': t, 'side': armed, 'max_depth': 0.0,
+                     'outcome_frozen': _outcome(ltp, t, armed, lo, hi, touch, turn)}
             else:
                 armed = 'above' if p > hi + touch else 'below' if p < lo - touch else armed
                 continue
@@ -256,6 +272,19 @@ def is_shared(t, ltp, bands, exclude):
     return False
 
 
+def near_real(t, ltp, bands):
+    """Is price within TOUCH + TURN of any lookback's real band at tick t? A fake-band
+    visit there could be steered by the real band, so it's no baseline."""
+    pad = TOUCH + TURN
+    return any(t < len(b) and b[t] - pad <= ltp <= tp[t] + pad for b, tp in bands.values())
+
+
+def edge_near(t, ltp, bands, exclude):
+    """Is another lookback's band edge (either side) within TOUCH of price at tick t?"""
+    return any(W != exclude and t < len(b) and min(abs(ltp - b[t]), abs(ltp - tp[t])) <= TOUCH
+               for W, (b, tp) in bands.items())
+
+
 def band_visits(E, ltp, bands):
     """Visits to each lookback's real band and to two fake copies (shifted up/down)."""
     out = []
@@ -268,8 +297,12 @@ def band_visits(E, ltp, bands):
         kinds = {'real': 0.0, 'fake_up': fake_offset(E, W, 1, med), 'fake_down': fake_offset(E, W, -1, med)}
         for kind, off in kinds.items():
             for v in scan_visits(ltp[:n], bot[:n] + off, top[:n] + off):
+                t, p = v['tick'], ltp[v['tick']]
                 out.append({'date': E, 'weeks': W, 'kind': kind,
-                            'shared': is_shared(v['tick'], ltp[v['tick']], bands, exclude=W), **v})
+                            'shared': is_shared(t, p, bands, exclude=W),
+                            'edge_near': edge_near(t, p, bands, exclude=W),
+                            'near_real': kind != 'real' and near_real(t, p, bands),
+                            'n_bands': len(bands), **v})
     return out
 
 
@@ -405,19 +438,22 @@ def plot_gap(df, out):
     fig.savefig(f'{out}/gap_vs_crossings.png', dpi=110)
 
 
-def visit_summary(bv):
-    """Per lookback x real/fake x solo/shared: visits, days, outcome shares, return rate."""
-    d = bv.assign(kind=bv.kind.str.replace(r'_(up|down)', '', regex=True),
-                  where=np.where(bv.shared, 'shared', 'solo'))
+def visit_summary(bv, by='shared'):
+    """Per lookback x real/fake x solo/shared: visits, days, outcome shares, return
+    rate (moving edges) and return rate against edges frozen at the visit's start.
+    Fake visits near a real band are dropped: they'd measure the real band."""
+    d = bv[(bv.kind == 'real') | ~bv.near_real]
+    d = d.assign(kind=d.kind.str.replace(r'_(up|down)', '', regex=True),
+                 where=np.where(d[by], 'shared', 'solo'))
+    rate = lambda oc, n: round((oc.get('edge_rejection', 0) + oc.get('stall_return', 0))
+                               / (n - oc.get('unresolved', 0)) * 100) if n > oc.get('unresolved', 0) else np.nan
     rows = []
     for (W, kind, where), g in d.groupby(['weeks', 'kind', 'where']):
-        oc = g.outcome.value_counts()
-        resolved = len(g) - oc.get('unresolved', 0)
-        back = oc.get('edge_rejection', 0) + oc.get('stall_return', 0)
+        oc, ocf = g.outcome.value_counts(), g.outcome_frozen.value_counts()
         rows.append({'weeks': W, 'kind': kind, 'where': where, 'visits': len(g), 'days': g.date.nunique(),
                      **{k: round(oc.get(k, 0) / len(g) * 100) for k in
                         ('edge_rejection', 'stall_return', 'pass_through', 'unresolved')},
-                     'return_rate': round(back / resolved * 100) if resolved else np.nan})
+                     'return_rate': rate(oc, len(g)), 'return_rate_frozen': rate(ocf, len(g))})
     return pd.DataFrame(rows)
 
 
@@ -445,7 +481,9 @@ def main():
     print(df.groupby('weeks')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
                            'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
     if len(bv):
-        print(visit_summary(bv).to_string(index=False))
+        for by in ('shared', 'edge_near'):
+            print(f'\n-- solo/shared by {by} --')
+            print(visit_summary(bv, by).to_string(index=False))
     print(f"{len(dates)} good days; wrote {out}/")
 
 
