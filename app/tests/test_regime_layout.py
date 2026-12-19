@@ -47,3 +47,12 @@ def test_gap_trend_and_empty_bins():
     g = gap_trend(w)
     assert g['gap_first'] > 55 and g['gap_last'] < 25 and g['gap_time_corr'] < -0.99
     assert empty_bins(np.array([0, 3, 0, 0, 2, 1, 0])) == 2
+
+
+def test_flips_ignore_visits_shorter_than_min_run():
+    from backtest.regime_layout import run_lengths
+    z = np.r_[np.full(200, -1), np.full(5, 1), np.full(10, -1), np.zeros(30), np.full(300, 1)].astype(np.int8)
+    assert flips(z, to=1) == 2                      # raw: the 5-tick blip counts
+    assert flips(z, to=1, min_run=120) == 1         # held: only the 300-tick stay
+    assert flips(z, to=-1, min_run=120) == 0
+    assert run_lengths(np.array([3, 3, 0, 0, 0, 3])).tolist() == [2, 2, 3, 3, 3, 1]

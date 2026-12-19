@@ -59,10 +59,24 @@ def runs(mask):
     return (np.diff(m, axis=1, prepend=0) == 1).sum(axis=1)
 
 
-def flips(zone, to=None):
-    """Side changes in a +1/-1/0 sequence, ignoring 0 (in between).
+MIN_RUN = 120   # ticks (~2-4 min) the LTP must stay in lime/brown for a visit to count
+
+
+def run_lengths(z):
+    """Per element: length of the run of equal values it belongs to."""
+    starts = np.r_[0, np.flatnonzero(np.diff(z)) + 1]
+    lens = np.diff(np.r_[starts, len(z)])
+    return np.repeat(lens, lens)
+
+
+def flips(zone, to=None, min_run=1):
+    """Side changes in a +1/-1/0 sequence, ignoring 0 (in between) and any
+    +1/-1 visit shorter than min_run ticks in a row.
     to=+1 counts only arrivals on +1 (brown -> lime), to=-1 only lime -> brown."""
-    z = zone[zone != 0]
+    starts = np.r_[0, np.flatnonzero(np.diff(zone)) + 1]
+    lens = np.diff(np.r_[starts, len(zone)])
+    vals = zone[starts]
+    z = vals[(vals != 0) & (lens >= min_run)]
     changed = z[1:] != z[:-1]
     if to is not None:
         changed &= z[1:] == to
@@ -126,6 +140,8 @@ def summarise(inst, E, N):
         'pct_ltp_mid': (zone == 0).mean() * 100,
         'flips': flips(zone), 'vwap_band_flips': flips(vwap_zone),
         'brown_to_lime': flips(zone, to=1), 'lime_to_brown': flips(zone, to=-1),
+        'brown_to_lime_held': flips(zone, to=1, min_run=MIN_RUN),
+        'lime_to_brown_held': flips(zone, to=-1, min_run=MIN_RUN),
         'band_width_close': width[last],
         'band_width_med': float(np.nanmedian(width)) if ordered.any() else np.nan,
         **gap_trend(width),
@@ -184,9 +200,11 @@ def nested_events(E, zones, near=10):
         n = min(len(z), len(z2))
         z, z2, d2 = z[:n], z2[:n], d2[:n]
         t = np.flatnonzero((z[1:] == TRANS_Z) & np.isin(z[:-1], (LIME_Z, BROWN_Z))) + 1
+        rl = run_lengths(z)
         base_trans, base_near = (z2 == TRANS_Z).mean(), (np.abs(d2) <= near).mean()
         for k in t:
             out.append({'date': E, 'weeks': W, 'tick': int(k),
+                        'held': bool(rl[k - 1] >= MIN_RUN and rl[k] >= MIN_RUN),
                         'from': 'lime' if z[k - 1] == LIME_Z else 'brown',
                         'next_zone': {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition',
                                       OTHER_Z: 'other'}[int(z2[k])],
