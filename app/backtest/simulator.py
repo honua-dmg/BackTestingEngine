@@ -13,6 +13,22 @@ import io
 from retrieval.utils import get_instrument_mapper
 FILEPATH = os.getenv("FILEPATH")
 
+# retreival_kite's Save.py writes the header interleaved per level (buy_*_1,
+# sell_*_1, buy_*_2, ...) but each row as 5 bid levels then 5 ask levels, so
+# the header's depth names are wrong. Name the trailing 30 columns by position.
+DEPTH_COLS = [f'{side}_{field}_{i}' for side in ('buy', 'sell') for i in range(1, 6)
+              for field in ('price', 'qty', 'orders')]
+
+
+def read_tick_csv(path):
+    df = pd.read_csv(path)
+    start = list(df.columns).index('buy_price_1')
+    if len(df.columns) - start != len(DEPTH_COLS):
+        raise ValueError(f"{path}: expected {len(DEPTH_COLS)} depth columns after buy_price_1, "
+                         f"got {len(df.columns) - start}")
+    df.columns = list(df.columns[:start]) + DEPTH_COLS
+    return df
+
 
 def get_all_tick_data(date_str):
     """
@@ -30,11 +46,11 @@ def get_all_tick_data(date_str):
         bse_data = pd.DataFrame()
         if "NSE" in stocks[stock]:     
             nse_path = os.path.join(base_path, "NSE",stock, f"{date_str}.csv")
-            nse_data = pd.read_csv(nse_path)
+            nse_data = read_tick_csv(nse_path)
             nse_data['stonk'] = nse_data['stonk'].apply(lambda x: mapper.convert_token(x)) 
         if "BSE" in stocks[stock]:
             bse_path = os.path.join(base_path, "BSE",stock, f"{date_str}.csv")
-            bse_data = pd.read_csv(bse_path)
+            bse_data = read_tick_csv(bse_path)
             bse_data['stonk'] = bse_data['stonk'].apply(lambda x: mapper.convert_token(x))
         try:
             df = pd.concat([nse_data,bse_data],ignore_index=True) # we're essentially taking either NSE or BSE, not both ofc
