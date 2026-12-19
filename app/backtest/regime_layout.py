@@ -59,7 +59,7 @@ def runs(mask):
     return (np.diff(m, axis=1, prepend=0) == 1).sum(axis=1)
 
 
-MIN_RUN = 120   # ticks (~2-4 min) the LTP must stay in lime/brown for a visit to count
+MIN_RUN = 120   # default ticks (~2-4 min) a stay must last to count; --min-run overrides
 
 
 def run_lengths(z):
@@ -102,7 +102,7 @@ def empty_bins(arr):
     return int((arr[nz[0]:nz[-1] + 1] == 0).sum()) if nz.size else 0
 
 
-def summarise(inst, E, N):
+def summarise(inst, E, N, min_run=MIN_RUN):
     rows = int(inst.curr_time_idx)
     codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
                             inst.highLow['sell'][:rows], inst.lowHigh['sell'][:rows])
@@ -140,8 +140,8 @@ def summarise(inst, E, N):
         'pct_ltp_mid': (zone == 0).mean() * 100,
         'flips': flips(zone), 'vwap_band_flips': flips(vwap_zone),
         'brown_to_lime': flips(zone, to=1), 'lime_to_brown': flips(zone, to=-1),
-        'brown_to_lime_held': flips(zone, to=1, min_run=MIN_RUN),
-        'lime_to_brown_held': flips(zone, to=-1, min_run=MIN_RUN),
+        'brown_to_lime_held': flips(zone, to=1, min_run=min_run),
+        'lime_to_brown_held': flips(zone, to=-1, min_run=min_run),
         'band_width_close': width[last],
         'band_width_med': float(np.nanmedian(width)) if ordered.any() else np.nan,
         **gap_trend(width),
@@ -200,7 +200,7 @@ def established_stays(z, min_run=MIN_RUN):
     return [(int(z[s]), int(s), int(n)) for s, n in zip(starts, lens) if n >= min_run]
 
 
-def nested_events(E, zones, near=10):
+def nested_events(E, zones, near=10, min_run=MIN_RUN):
     """Each established entry into lookback W's transition zone: a 120+ tick stay in
     lime or brown followed (flicker ignored) by a 120+ tick stay in the transition
     zone. At the first tick of that transition stay, where the LTP sat in lookback
@@ -212,7 +212,7 @@ def nested_events(E, zones, near=10):
         (z, _), (z2, d2) = zones[W], zones[W + 1]
         n = min(len(z), len(z2))
         z, z2, d2 = z[:n], z2[:n], d2[:n]
-        stays = established_stays(z)
+        stays = established_stays(z, min_run)
         base_trans, base_near = (z2 == TRANS_Z).mean(), (np.abs(d2) <= near).mean()
         for i in range(1, len(stays)):
             (prev, _, prev_n), (cur, k, cur_n) = stays[i - 1], stays[i]
@@ -228,7 +228,7 @@ def nested_events(E, zones, near=10):
 
 
 def run_day(args):
-    i, dates = args
+    i, dates, min_run = args
     E, ticks, out, zones = dates[i], day_records(dates[i]), [], {}
     for W in WEEKS:
         start = week_start(E, W) if W else E
@@ -245,10 +245,10 @@ def run_day(args):
         for t in ticks:
             inst.parse(t)
         if inst.curr_time_idx:
-            out.append({'weeks': W, 'start': start, **summarise(inst, E, N)})
+            out.append({'weeks': W, 'start': start, **summarise(inst, E, N, min_run)})
             zones[W] = row_zones(inst)
     print(f"[regime_layout] {E} done", flush=True)
-    return out, nested_events(E, zones)
+    return out, nested_events(E, zones, min_run=min_run)
 
 
 def good_dates():
@@ -260,7 +260,7 @@ def good_dates():
     return out
 
 
-def plot(df):
+def plot(df, out):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -280,10 +280,10 @@ def plot(df):
         ax.grid(alpha=.2)
     axes[0].legend(ncol=len(WEEKS), fontsize=8)
     fig.tight_layout()
-    fig.savefig(f'{OUT_DIR}/regime_layout.png', dpi=110)
+    fig.savefig(f'{out}/regime_layout.png', dpi=110)
 
 
-def plot_gap(df):
+def plot_gap(df, out):
     """Transition-gap width vs brown->lime crossings, one column per Wednesday lookback.
     Only days the LTP spent time in brown: elsewhere a crossing was never possible."""
     import matplotlib
@@ -314,29 +314,31 @@ def plot_gap(df):
     axes[1, 0].set_ylim(0, 110)
     fig.suptitle('Transition gap width vs brown→lime crossings (days the LTP was in brown and the bands were ordered)')
     fig.tight_layout()
-    fig.savefig(f'{OUT_DIR}/gap_vs_crossings.png', dpi=110)
+    fig.savefig(f'{out}/gap_vs_crossings.png', dpi=110)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=8)
     ap.add_argument('--limit', type=int, default=0, help='only the last LIMIT days (smoke test)')
+    ap.add_argument('--min-run', type=int, default=MIN_RUN, help='ticks a stay must last to count')
     a = ap.parse_args()
     dates = good_dates()
     for d in dates:          # build missing profiles once, serially, before workers read them
         profile(d)
     idx = range(len(dates) - a.limit if a.limit else 0, len(dates))
     with Pool(a.workers) as pool:
-        results = list(pool.imap(run_day, [(i, dates) for i in idx]))
-    os.makedirs(OUT_DIR, exist_ok=True)
+        results = list(pool.imap(run_day, [(i, dates, a.min_run) for i in idx]))
+    out = f'{OUT_DIR}/hold{a.min_run}'
+    os.makedirs(out, exist_ok=True)
     df = pd.DataFrame([r for rows, _ in results for r in rows])
-    pd.DataFrame([e for _, ev in results for e in ev]).to_csv(f'{OUT_DIR}/nested_events.csv', index=False)
-    df.to_csv(f'{OUT_DIR}/regime_layout.csv', index=False)
-    plot(df)
-    plot_gap(df)
+    pd.DataFrame([e for _, ev in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
+    df.to_csv(f'{out}/regime_layout.csv', index=False)
+    plot(df, out)
+    plot_gap(df, out)
     print(df.groupby('weeks')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
                            'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
-    print(f"{len(dates)} good days; wrote {OUT_DIR}/regime_layout.csv and .png")
+    print(f"{len(dates)} good days; wrote {out}/")
 
 
 if __name__ == '__main__':
