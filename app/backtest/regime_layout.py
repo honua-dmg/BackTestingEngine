@@ -11,6 +11,7 @@ graph does, and summarise E's rows. One CSV row per (E, N), plus charts.
 import argparse
 import datetime as dt
 import glob
+import hashlib
 import os
 from multiprocessing import Pool
 
@@ -240,6 +241,38 @@ def scan_visits(ltp, bot, top, touch=TOUCH, turn=TURN):
     return out
 
 
+def fake_offset(date, weeks, direction, width_med):
+    """Signed shift for a fake band: (day's median band width + U(30, 100)) points,
+    up for direction +1, down for -1. U is a hash of the inputs, so reruns match."""
+    u = int(hashlib.md5(f"{date}|{weeks}|{direction}".encode()).hexdigest(), 16) / 16 ** 32
+    return direction * (width_med + 30 + 70 * u)
+
+
+def is_shared(t, ltp, bands, exclude):
+    """Is price inside (+/- TOUCH) any lookback's real band other than `exclude` at tick t?"""
+    for W, (bot, top) in bands.items():
+        if W != exclude and t < len(bot) and bot[t] - TOUCH <= ltp <= top[t] + TOUCH:
+            return True
+    return False
+
+
+def band_visits(E, ltp, bands):
+    """Visits to each lookback's real band and to two fake copies (shifted up/down)."""
+    out = []
+    for W, (bot, top) in bands.items():
+        n = min(len(ltp), len(bot))
+        width = top[:n] - bot[:n]
+        if np.all(np.isnan(width)):
+            continue
+        med = float(np.nanmedian(width))
+        kinds = {'real': 0.0, 'fake_up': fake_offset(E, W, 1, med), 'fake_down': fake_offset(E, W, -1, med)}
+        for kind, off in kinds.items():
+            for v in scan_visits(ltp[:n], bot[:n] + off, top[:n] + off):
+                out.append({'date': E, 'weeks': W, 'kind': kind,
+                            'shared': is_shared(v['tick'], ltp[v['tick']], bands, exclude=W), **v})
+    return out
+
+
 ZONE_NAME = {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition', OTHER_Z: 'other'}
 
 
@@ -280,7 +313,7 @@ def nested_events(E, zones, near=10, min_run=MIN_RUN):
 
 def run_day(args):
     i, dates, min_run = args
-    E, ticks, out, zones = dates[i], day_records(dates[i]), [], {}
+    E, ticks, out, zones, bands, ltp = dates[i], day_records(dates[i]), [], {}, {}, None
     for W in WEEKS:
         start = week_start(E, W) if W else E
         if start < dates[0]:
@@ -298,8 +331,12 @@ def run_day(args):
         if inst.curr_time_idx:
             out.append({'weeks': W, 'start': start, **summarise(inst, E, N, min_run)})
             zones[W] = row_zones(inst)
+            if W:
+                bands[W] = band_edges(inst)
+                ltp = inst.ltpdf[:inst.curr_time_idx, 0].copy()
     print(f"[regime_layout] {E} done", flush=True)
-    return out, nested_events(E, zones, min_run=min_run)
+    visits = band_visits(E, ltp, bands) if ltp is not None else []
+    return out, nested_events(E, zones, min_run=min_run), visits
 
 
 def good_dates():
@@ -368,6 +405,22 @@ def plot_gap(df, out):
     fig.savefig(f'{out}/gap_vs_crossings.png', dpi=110)
 
 
+def visit_summary(bv):
+    """Per lookback x real/fake x solo/shared: visits, days, outcome shares, return rate."""
+    d = bv.assign(kind=bv.kind.str.replace(r'_(up|down)', '', regex=True),
+                  where=np.where(bv.shared, 'shared', 'solo'))
+    rows = []
+    for (W, kind, where), g in d.groupby(['weeks', 'kind', 'where']):
+        oc = g.outcome.value_counts()
+        resolved = len(g) - oc.get('unresolved', 0)
+        back = oc.get('edge_rejection', 0) + oc.get('stall_return', 0)
+        rows.append({'weeks': W, 'kind': kind, 'where': where, 'visits': len(g), 'days': g.date.nunique(),
+                     **{k: round(oc.get(k, 0) / len(g) * 100) for k in
+                        ('edge_rejection', 'stall_return', 'pass_through', 'unresolved')},
+                     'return_rate': round(back / resolved * 100) if resolved else np.nan})
+    return pd.DataFrame(rows)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=8)
@@ -382,13 +435,17 @@ def main():
         results = list(pool.imap(run_day, [(i, dates, a.min_run) for i in idx]))
     out = f'{OUT_DIR}/hold{a.min_run}'
     os.makedirs(out, exist_ok=True)
-    df = pd.DataFrame([r for rows, _ in results for r in rows])
-    pd.DataFrame([e for _, ev in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
+    df = pd.DataFrame([r for rows, _, _ in results for r in rows])
+    bv = pd.DataFrame([v for _, _, vs in results for v in vs])
+    bv.to_csv(f'{out}/band_visits.csv', index=False)
+    pd.DataFrame([e for _, ev, _ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
     df.to_csv(f'{out}/regime_layout.csv', index=False)
     plot(df, out)
     plot_gap(df, out)
     print(df.groupby('weeks')[['pct_ordered', 'pct_ltp_lime', 'pct_ltp_brown', 'pct_ltp_mid',
                            'flips', 'vwap_band_flips', 'lime_runs', 'brown_runs']].median().round(2))
+    if len(bv):
+        print(visit_summary(bv).to_string(index=False))
     print(f"{len(dates)} good days; wrote {out}/")
 
 

@@ -95,3 +95,13 @@ def test_scan_visits_review_focus():
     assert [(x['side'], x['outcome']) for x in v] == [('above', 'pass_through')]
     bot, top = np.array([100., 105., 110.]), np.array([120., 125., 131.])   # band drifts onto LTP
     assert scan_visits(np.array([128., 128., 128.]), bot, top)[0]['side'] == 'above'
+
+
+def test_fake_offset_and_shared():
+    from backtest.regime_layout import fake_offset, is_shared
+    up = fake_offset('2026-12-15', 2, +1, 40.0)
+    assert 70 <= up < 140 and up == fake_offset('2026-12-15', 2, +1, 40.0)
+    assert fake_offset('2026-12-15', 2, -1, 40.0) < 0
+    bands = {1: (np.array([100.]), np.array([120.])), 3: (np.array([200.]), np.array([220.]))}
+    assert is_shared(0, 124.0, bands, exclude=3) is True
+    assert is_shared(0, 124.0, bands, exclude=1) is False
