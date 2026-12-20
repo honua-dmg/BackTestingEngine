@@ -44,7 +44,7 @@ def test_short_entry_target_exit():
                          (114.0, 114.0, lime, brown),        # entry at 114, target 110
                          (112.0, 112.0, lime, brown),
                          (109.0, 109.0, lime, brown)]        # exit at target
-    ev = _step_all(AlignRule(), rows)
+    ev = _step_all(AlignRule(min_dist=None, early=None, cutoff=None), rows)
     assert [(e['type'], e['row']) for e in ev] == [('entry', 31), ('exit', 33)]
     assert ev[0]['side'] == 'short' and ev[0]['target'] == 110.0 and ev[0]['stop'] == 164.0   # 50-point default stop
     assert ev[1]['reason'] == 'target' and ev[1]['pnl'] == 114.0 - 109.0
@@ -54,21 +54,21 @@ def test_no_signal_inside_quiet_window_and_skip_past_target():
     lime = {W: 110.0 for W in (1, 2, 3, 4)}
     brown = {W: 80.0 for W in (1, 2, 3, 4)}
     hit = (115.0, 115.0, lime, brown)
-    assert _step_all(AlignRule(), _quiet(10) + [hit] * 3) == []              # row < 30
+    assert _step_all(AlignRule(min_dist=None, early=None, cutoff=None), _quiet(10) + [hit] * 3) == []              # row < 30
     rows = _quiet(30) + [hit, (109.0, 109.0, lime, brown), (109.0, 109.0, lime, brown)]
-    assert [e for e in _step_all(AlignRule(), rows) if e['type'] == 'entry'] == []   # entry already past target
+    assert [e for e in _step_all(AlignRule(min_dist=None, early=None, cutoff=None), rows) if e['type'] == 'entry'] == []   # entry already past target
 
 
 def test_stop_time_cap_and_inverted_flag():
     lime = {W: 110.0 for W in (1, 2, 3, 4)}
     brown = {W: 80.0 for W in (1, 2, 3, 4)}
-    rule = AlignRule(max_hold=5, max_minutes=None, cap=1)
+    rule = AlignRule(max_hold=5, max_minutes=None, cap=1, min_dist=None, early=None, cutoff=None)
     rows = _quiet(30) + [(115.0, 115.0, lime, brown)] + [(116.0, 116.0, lime, brown)] * 8
     rows += _quiet(40) + [(115.0, 115.0, lime, brown)] * 3      # 2nd signal: blocked by cap
     ev = _step_all(rule, rows)
     assert [(e['type'], e.get('reason')) for e in ev] == [('entry', None), ('exit', 'time')]
     inv_lime = {1: 70.0, 2: 110.0, 3: 110.0, 4: 110.0}           # 1-week lime bottom below its brown top
-    ev = _step_all(AlignRule(), _quiet(30) + [(115.0, 115.0, inv_lime, brown), (114.0, 114.0, inv_lime, brown)])
+    ev = _step_all(AlignRule(min_dist=None, early=None, cutoff=None), _quiet(30) + [(115.0, 115.0, inv_lime, brown), (114.0, 114.0, inv_lime, brown)])
     assert ev[0]['inverted'] == [1]
 
 
@@ -88,7 +88,7 @@ def test_rule_reproduces_the_backtest_trades():
         tp = tapes[d]
         _, b, k = day_book(d)
         mid = (b + k) / 2
-        rule = AlignRule(stop=100.0, max_hold=3000, max_minutes=None)   # the settings backtested
+        rule = AlignRule(stop=100.0, max_hold=3000, max_minutes=None, min_dist=None, early=None, cutoff=None)   # the settings backtested
         ws = [W for W in (1, 2, 3, 4) if f'w{W}_lime_lo' in tp]
         for t in range(len(tp['ltp'])):
             for e in rule.step(t, tp['ltp'][t], mid[t], {W: tp[f'w{W}_lime_lo'][t] for W in ws},
@@ -135,7 +135,7 @@ def _stub_feeds(offsets, n_today, monkeypatch):
 def test_align_live_steps_each_new_row_once(monkeypatch):
     from live.align_signals import AlignLive
     insts, feeds = _stub_feeds((0, 100, 100, 100), 0, monkeypatch)   # 1-week window replayed no yesterday
-    live = AlignLive(feeds, 'd')
+    live = AlignLive(feeds, 'd', min_dist=None, early=None, cutoff=None)
     for n in range(1, 40):
         for i in insts.values():
             i.curr_time_idx = i.off + n
@@ -148,7 +148,7 @@ def test_align_live_steps_each_new_row_once(monkeypatch):
 def test_align_live_catches_up_after_a_late_attach(monkeypatch):
     from live.align_signals import AlignLive
     insts, feeds = _stub_feeds((5, 5, 5, 5), 40, monkeypatch)        # history loaded at today-row 40
-    live = AlignLive(feeds, 'd')
+    live = AlignLive(feeds, 'd', min_dist=None, early=None, cutoff=None)
     live.parse(None)
     assert [(e['type'], e['row'], e['live']) for e in live.events] == [('entry', 31, False)]
     assert live.next_row == 40
@@ -157,7 +157,7 @@ def test_align_live_catches_up_after_a_late_attach(monkeypatch):
 def test_finish_drops_a_trade_entered_on_the_last_row():
     lime = {W: 110.0 for W in (1, 2, 3, 4)}
     brown = {W: 80.0 for W in (1, 2, 3, 4)}
-    rule = AlignRule()
+    rule = AlignRule(min_dist=None, early=None, cutoff=None)
     rows = _quiet(30) + [(115.0, 115.0, lime, brown), (114.0, 114.0, lime, brown)]
     ev = []
     for t, (l, p, a, b) in enumerate(rows):
@@ -165,15 +165,50 @@ def test_finish_drops_a_trade_entered_on_the_last_row():
     assert rule.finish(len(rows) - 1, 114.0) == [] and rule.pos is None    # backtest: 'skip'
 
 
-def test_defaults_are_50_point_stop_and_30_minute_limit():
+def test_defaults():
     rule = AlignRule()
-    assert rule.stop == 50.0 and rule.max_minutes == 30 and rule.max_hold is None
+    assert (rule.stop, rule.max_minutes, rule.max_hold) == (50.0, 180, None)
+    assert rule.min_dist == 20.0 and rule.early == (5, 20.0) and rule.cutoff == 12 * 3600 + 15 * 60
+
+
+def _signal_rows(target=110.0, ltp=135.0, after=()):
+    lime = {W: 100.0 for W in (1, 2, 3, 4)}
+    lime[3] = target
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    return _quiet(30) + [(ltp, ltp, lime, brown)] + [(p, p, lime, brown) for p in after]
+
+
+def _run(rule, rows, t0=10 * 3600, dt_s=60):
+    ev = []
+    for i, (l, p, a, b) in enumerate(rows):
+        ev += rule.step(i, l, p, a, b, now=t0 + i * dt_s)
+    return ev
+
+
+def test_min_target_distance_skips_close_targets():
+    rule = AlignRule(early=None, cutoff=None)
+    assert _run(rule, _signal_rows(target=120.0, ltp=135.0, after=[134.0])) == []          # 15 pts away: skip
+    ev = _run(AlignRule(early=None, cutoff=None), _signal_rows(target=110.0, ltp=135.0, after=[134.0]))
+    assert [e['type'] for e in ev] == ['entry']                                              # 25 pts: trade
+
+
+def test_early_exit_when_20_against_within_5_minutes():
+    rows = _signal_rows(after=[134.0, 140.0, 155.0])      # short from 134; +21 against at the 2nd row after entry
+    ev = _run(AlignRule(cutoff=None), rows)
+    assert [(e['type'], e.get('reason')) for e in ev] == [('entry', None), ('exit', 'early')]
+    assert ev[1]['pnl'] == 134.0 - 155.0
+
+
+def test_no_entries_after_the_cutoff():
+    rows = _signal_rows(after=[134.0])
+    assert _run(AlignRule(early=None), rows, t0=11 * 3600 + 30 * 60) != []      # signal (row 30) at 12:00
+    assert _run(AlignRule(early=None), rows, t0=11 * 3600 + 50 * 60) == []      # signal at 12:20
 
 
 def test_time_limit_in_minutes_uses_the_row_clock():
     lime = {W: 110.0 for W in (1, 2, 3, 4)}
     brown = {W: 80.0 for W in (1, 2, 3, 4)}
-    rule = AlignRule(max_minutes=30)
+    rule = AlignRule(max_minutes=30, min_dist=None, early=None, cutoff=None)
     ev = []
     for t, (l, p, a, b) in enumerate(_quiet(30) + [(115.0, 115.0, lime, brown)] * 6):
         now = 9 * 3600 + 15 * 60 + t * 600            # 10 minutes per row

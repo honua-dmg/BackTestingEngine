@@ -52,11 +52,16 @@ class AlignRule:
     Events are dicts: type 'entry' (row, price, side, target, stop, score, inverted)
     or 'exit' (row, price, side, reason, pnl, entry_row)."""
 
-    def __init__(self, k=4, quiet=30, target_w=3, stop=50.0, max_hold=None, max_minutes=30, cap=3):
-        """Time limit: max_minutes by the row clock (step's `now`, seconds), and/or
-        max_hold rows. Backtested original: stop=100, max_hold=3000, max_minutes=None."""
+    def __init__(self, k=4, quiet=30, target_w=3, stop=50.0, max_hold=None, max_minutes=180, cap=3,
+                 min_dist=20.0, early=(5, 20.0), cutoff=12 * 3600 + 15 * 60):
+        """Defaults (2026-12-21): 50-pt stop, 3 h limit by the row clock (step's `now`,
+        seconds), skip targets < min_dist pts away, exit if early[1] pts against within
+        early[0] minutes, no entries after `cutoff` (seconds since midnight; 12:15).
+        Time-based pieces need `now`. Original backtest: stop=100, max_hold=3000,
+        max_minutes=None, min_dist=None, early=None, cutoff=None."""
         self.k, self.quiet, self.target_w, self.stop, self.cap = k, quiet, target_w, stop, cap
         self.max_hold, self.max_minutes = max_hold, max_minutes
+        self.min_dist, self.early, self.cutoff = min_dist, early, cutoff
         self.last_hit = {'short': None, 'long': None}
         self.pending = None          # signal waiting for the next row's fill
         self.pos = None              # open trade
@@ -91,12 +96,15 @@ class AlignRule:
         elif self.pos is not None:
             long = self.pos['side'] == 'long'
             t0 = self.pos.get('entry_time')
+            held = (now - t0) if now is not None and t0 is not None else None
+            fav = (px - self.pos['entry']) if long else (self.pos['entry'] - px)
             timed_out = ((self.max_hold is not None and row - self.pos['entry_row'] >= self.max_hold) or
-                         (self.max_minutes is not None and now is not None and t0 is not None
-                          and now - t0 >= self.max_minutes * 60))
+                         (self.max_minutes is not None and held is not None and held >= self.max_minutes * 60))
+            early = (self.early is not None and held is not None and held <= self.early[0] * 60
+                     and fav <= -self.early[1])
             reason = ('target' if (px >= self.pos['target'] if long else px <= self.pos['target']) else
                       'stop' if (px <= self.pos['stop'] if long else px >= self.pos['stop']) else
-                      'time' if timed_out else None)
+                      'time' if timed_out else 'early' if early else None)
             if reason:
                 out.append(self._exit(row, px, reason))
                 exited = True
@@ -107,7 +115,9 @@ class AlignRule:
             self.last_hit[side] = row
             if fresh and not exited and self.pos is None and self.pending is None and self.trades < self.cap:
                 tgt = (lime if side == 'short' else brown).get(self.target_w, np.nan)
-                ok = not np.isnan(tgt) and ((tgt < ltp) if side == 'short' else (tgt > ltp))
+                ok = (not np.isnan(tgt) and ((tgt < ltp) if side == 'short' else (tgt > ltp))
+                      and (self.min_dist is None or abs(tgt - ltp) >= self.min_dist)
+                      and (self.cutoff is None or now is None or now <= self.cutoff))
                 if ok:
                     self.pending = {'side': side, 'target': float(tgt), 'score': self.score,
                                     'inverted': list(self.inverted), 'signal_row': row}
@@ -202,9 +212,9 @@ class AlignLive:
     first call (catch-up), so the quiet window and the cap match the backtest;
     their events carry live=False."""
 
-    def __init__(self, feeds, today, publish=None):
+    def __init__(self, feeds, today, publish=None, **rule_kw):
         self.feeds, self.today, self.publish = feeds, today, publish   # feeds: {W: MultiDayFeed}
-        self.rule, self.events, self.next_row = AlignRule(), [], 0
+        self.rule, self.events, self.next_row = AlignRule(**rule_kw), [], 0
 
     def parse(self, tick):
         # The arriving tick's time stamps the newest row; rows caught up at startup
