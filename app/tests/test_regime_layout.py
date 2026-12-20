@@ -276,3 +276,4 @@ def test_features_from_codes():
     assert f['pink_n'].tolist() == [1, 0] and f['orange_n'].tolist() == [0, 1]
     assert f['lime_lo'].tolist() == [104, 103] and f['brown_hi'].tolist() == [101, 100]
     assert f['gap'].tolist() == [2, 2] and f['runs'].tolist() == [4, 5]
+    assert f['lime_hi'].tolist() == [106, 104] and f['brown_lo'].tolist() == [100, 100]

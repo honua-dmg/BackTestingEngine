@@ -431,7 +431,10 @@ def features_from_codes(codes, base):
     shown = codes != 16
     change = (np.diff(codes.astype(np.int16), axis=1) != 0) & shown[:, 1:]
     runs = shown[:, 0].astype(int) + (change & shown[:, 1:]).sum(1)
-    return {'lime_n': lime.sum(1), 'brown_n': brown.sum(1), 'pink_n': (codes == 8).sum(1),
+    lime_hi = np.where(has_l, np.where(lime, cols, -1).max(1) + base, np.nan).astype(float)
+    brown_lo = np.where(has_b, np.where(brown, cols, 10 ** 9).min(1) + base, np.nan).astype(float)
+    return {'lime_hi': lime_hi, 'brown_lo': brown_lo,
+            'lime_n': lime.sum(1), 'brown_n': brown.sum(1), 'pink_n': (codes == 8).sum(1),
             'orange_n': (codes == 2).sum(1), 'lime_lo': lime_lo, 'brown_hi': brown_hi,
             'gap': lime_lo - brown_hi - 1, 'runs': runs}
 
