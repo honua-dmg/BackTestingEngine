@@ -1,0 +1,102 @@
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+import datetime as dt
+
+import numpy as np
+import pytest
+
+from live.align_signals import AlignRule, wednesday_starts, zone_edges
+
+NAN = np.nan
+
+
+def _step_all(rule, rows):
+    """rows: (ltp, px, lime_lo{W}, brown_hi{W}); returns all events."""
+    out = []
+    for i, (ltp, px, lime, brown) in enumerate(rows):
+        out += rule.step(i, ltp, px, lime, brown)
+    return out + rule.finish(len(rows) - 1, rows[-1][1])
+
+
+def _quiet(n, ltp=100.0):
+    lime = {W: 120.0 for W in (1, 2, 3, 4)}
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    return [(ltp, ltp, lime, brown)] * n
+
+
+def test_wednesday_starts():
+    assert wednesday_starts(dt.date(2026, 12, 15)) == [dt.date(2026, 12, 9), dt.date(2026, 12, 2),
+                                                        dt.date(2026, 11, 25), dt.date(2026, 11, 18)]
+    assert wednesday_starts(dt.date(2026, 12, 16))[0] == dt.date(2026, 12, 9)   # Wednesday -> week before
+
+
+def test_zone_edges_and_inverted():
+    codes = np.array([[10, 10, 0, 5, 5], [5, 0, 10, 10, 16]], dtype=np.uint8)
+    lime_lo, brown_hi = zone_edges(codes, base=100)
+    assert lime_lo.tolist() == [103, 100] and brown_hi.tolist() == [101, 103]   # row 2 inverted
+
+
+def test_short_entry_target_exit():
+    lime = {W: 110.0 for W in (1, 2, 3, 4)}
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    rows = _quiet(30) + [(115.0, 115.0, lime, brown),        # row 30: all 4 lime -> short signal
+                         (114.0, 114.0, lime, brown),        # entry at 114, target 110
+                         (112.0, 112.0, lime, brown),
+                         (109.0, 109.0, lime, brown)]        # exit at target
+    ev = _step_all(AlignRule(), rows)
+    assert [(e['type'], e['row']) for e in ev] == [('entry', 31), ('exit', 33)]
+    assert ev[0]['side'] == 'short' and ev[0]['target'] == 110.0 and ev[0]['stop'] == 214.0
+    assert ev[1]['reason'] == 'target' and ev[1]['pnl'] == 114.0 - 109.0
+
+
+def test_no_signal_inside_quiet_window_and_skip_past_target():
+    lime = {W: 110.0 for W in (1, 2, 3, 4)}
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    hit = (115.0, 115.0, lime, brown)
+    assert _step_all(AlignRule(), _quiet(10) + [hit] * 3) == []              # row < 30
+    rows = _quiet(30) + [hit, (109.0, 109.0, lime, brown), (109.0, 109.0, lime, brown)]
+    assert [e for e in _step_all(AlignRule(), rows) if e['type'] == 'entry'] == []   # entry already past target
+
+
+def test_stop_time_cap_and_inverted_flag():
+    lime = {W: 110.0 for W in (1, 2, 3, 4)}
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    rule = AlignRule(max_hold=5, cap=1)
+    rows = _quiet(30) + [(115.0, 115.0, lime, brown)] + [(116.0, 116.0, lime, brown)] * 8
+    rows += _quiet(40) + [(115.0, 115.0, lime, brown)] * 3      # 2nd signal: blocked by cap
+    ev = _step_all(rule, rows)
+    assert [(e['type'], e.get('reason')) for e in ev] == [('entry', None), ('exit', 'time')]
+    inv_lime = {1: 70.0, 2: 110.0, 3: 110.0, 4: 110.0}           # 1-week lime bottom below its brown top
+    ev = _step_all(AlignRule(), _quiet(30) + [(115.0, 115.0, inv_lime, brown), (114.0, 114.0, inv_lime, brown)])
+    assert ev[0]['inverted'] == [1]
+
+
+TRADES = '/Users/gurusai/data/kite/experiments/align_cases/trades.csv'
+
+
+@pytest.mark.skipif(not os.path.exists(TRADES), reason='needs the saved backtest trades and tapes')
+def test_rule_reproduces_the_backtest_trades():
+    import pandas as pd
+    from backtest.zone_dynamics import load_tapes
+    from backtest.confluence_rule import day_book
+    want = pd.read_csv(TRADES)
+    tapes = load_tapes()
+    got = []
+    days = sorted(want.date.unique())[:15]                       # 15 days keeps the test fast
+    for d in days:
+        tp = tapes[d]
+        _, b, k = day_book(d)
+        mid = (b + k) / 2
+        rule = AlignRule()
+        ws = [W for W in (1, 2, 3, 4) if f'w{W}_lime_lo' in tp]
+        for t in range(len(tp['ltp'])):
+            for e in rule.step(t, tp['ltp'][t], mid[t], {W: tp[f'w{W}_lime_lo'][t] for W in ws},
+                               {W: tp[f'w{W}_brown_hi'][t] for W in ws}):
+                if e['type'] == 'exit':
+                    got.append((d, e['entry_row'], e['row'], e['side'], round(e['pnl'], 2)))
+        for e in rule.finish(len(tp['ltp']) - 1, mid[-1]):
+            got.append((d, e['entry_row'], e['row'], e['side'], round(e['pnl'], 2)))
+    w = want[want.date.isin(days)]
+    exp = [(r.date, r.entry_row, r.exit_row, r.side, round(r.gross, 2)) for r in w.itertuples()]
+    assert got == exp
