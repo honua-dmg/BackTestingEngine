@@ -82,32 +82,55 @@ def day_book(d):
 
 
 COST = 15.0      # points per round trip: STT 0.05% of ~26k sell (~13) + exchange/stamp/brokerage (~2)
-GRID = dict(target=[20, 30, 45, 60, 90], stop=[10, 20, 35, 50], max_hold=[300, 1000, 3000], conf=[0, 1, 2])
+
+FAMILIES = {
+    # fade the confluence touch: long from above, short from below
+    'fade': dict(file='confluence.csv',
+                 grid=dict(target=[20, 30, 45, 60, 90], stop=[10, 20, 35, 50], max_hold=[300, 1000, 3000],
+                           conf=[0, 1, 2])),
+    # follow price into a lookback's top/bottom strip (new window extreme)
+    'edge': dict(file='edge_events.csv',
+                 grid=dict(target=[40, 80, 150, 300], stop=[0, 15, 40], max_hold=[1000, 3000, 10 ** 6],
+                           agree=[0, 1, 2, 3], confirm=[0, 60], weeks=[0, 1, 4])),
+}
 
 
-def run_grid(events, books, combos, cost=COST):
+def select(ev, p):
+    """Signals for parameter set p: fade filters on confluence; edge filters on
+    agreement and lookback, and with confirm=k enters k ticks after the strip entry
+    only if price is still in the strip then."""
+    if 'conf' in p:
+        return ev[ev.conf >= p['conf']]
+    ev = ev[ev.agree >= p['agree']]
+    if p['weeks']:
+        ev = ev[ev.weeks == p['weeks']]
+    if p['confirm']:
+        ev = ev[ev.run > p['confirm']].assign(tick=lambda d: d.tick + p['confirm'])
+    return ev
+
+
+def run_grid(events, books, params, cost=COST):
     """Per parameter set: trades, mean net points/trade, win rate, and a day-resampled
     95% interval on the mean net (whole days resampled, since trades cluster by day)."""
     rng = np.random.default_rng(0)
     rows = []
-    by_day = {d: g.to_dict('records') for d, g in events.groupby('date')}
-    for target, stop, max_hold, conf in combos:
+    for p in params:
         per_day = {}
-        for d, ev in by_day.items():
+        for d, g in select(events, p).groupby('date'):
             if d not in books:
                 continue
             bid, ask = books[d]
-            tr = simulate([e for e in ev if e['conf'] >= conf], bid, ask, target, stop, max_hold)
+            tr = simulate(g.to_dict('records'), bid, ask, p['target'], p['stop'], p['max_hold'])
             if tr:
                 per_day[d] = np.array([t['pnl'] for t in tr]) - cost
         if not per_day:
             continue
-        sums = np.array([v.sum() for v in per_day.values()]); cnts = np.array([len(v) for v in per_day.values()])
+        sums = np.array([v.sum() for v in per_day.values()])
+        cnts = np.array([len(v) for v in per_day.values()])
         allp = np.concatenate(list(per_day.values()))
         boot = [sums[i].sum() / cnts[i].sum() for i in (rng.integers(0, len(sums), len(sums)) for _ in range(1000))]
         lo, hi = np.percentile(boot, [2.5, 97.5])
-        rows.append(dict(target=target, stop=stop, max_hold=max_hold, conf=conf, trades=len(allp),
-                         days=len(per_day), net=allp.mean(), gross=allp.mean() + cost,
+        rows.append(dict(**p, trades=len(allp), days=len(per_day), net=allp.mean(), gross=allp.mean() + cost,
                          win=(allp + cost > 0).mean() * 100, lo=lo, hi=hi, total=allp.sum()))
     return pd.DataFrame(rows)
 
@@ -116,25 +139,28 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=9)
     ap.add_argument('--hold', type=int, default=120, help='which hold{N} experiment folder to read')
+    ap.add_argument('--family', choices=list(FAMILIES), default='fade')
     a = ap.parse_args()
-    src = f'{OUT_DIR}/hold{a.hold}'
-    ev = pd.read_csv(f'{src}/confluence.csv')
-    real = ev[ev.kind == 'real']
-    fake = ev[(ev.kind != 'real') & ~ev.near_real]
+    src, fam = f'{OUT_DIR}/hold{a.hold}', FAMILIES[a.family]
+    ev = pd.read_csv(f'{src}/{fam["file"]}')
+    real = ev[ev.kind == 'real'] if 'kind' in ev else ev
+    fake = ev[(ev.kind != 'real') & ~ev.near_real] if 'kind' in ev else None
     with Pool(a.workers) as pool:
         books = {d: (b, k) for d, b, k in pool.map(day_book, sorted(ev.date.unique()))}
-    combos = list(itertools.product(*GRID.values()))
-    train = run_grid(real[real.date < SPLIT], books, combos)
+    keys = list(fam['grid'])
+    params = [dict(zip(keys, v)) for v in itertools.product(*fam['grid'].values())]
+    train = run_grid(real[real.date < SPLIT], books, params)
     train = train[train.trades >= 100].sort_values('lo', ascending=False)
-    train.to_csv(f'{src}/rule_train_grid.csv', index=False)
-    print('TRAIN (2026-03..09), top 10 by lower bound of net points/trade:')
+    train.to_csv(f'{src}/rule_{a.family}_train.csv', index=False)
+    print(f'[{a.family}] TRAIN (2026-03..09): {len(params)} rules; gross > 0 on {(train.gross > 0).sum()} of {len(train)} '
+          f'with >= 100 trades; net > 0 on {(train.net > 0).sum()}. Top 10 by lower bound of net points/trade:')
     print(train.head(10).round(1).to_string(index=False))
-    pick = [tuple(r) for r in train.head(3)[list(GRID)].itertuples(index=False)]
-    print('\nTEST (2026-10..12), top 3 train rules, judged once:')
-    test_real = run_grid(real[real.date >= SPLIT], books, pick).assign(levels='real')
-    test_fake = run_grid(fake[fake.date >= SPLIT], books, pick).assign(levels='fake')
-    out = pd.concat([test_real, test_fake]).sort_values(list(GRID) + ['levels'])
-    out.to_csv(f'{src}/rule_test.csv', index=False)
+    pick = [dict(zip(keys, r)) for r in train.head(3)[keys].itertuples(index=False)]
+    print(f'\n[{a.family}] TEST (2026-10..12), top 3 train rules, judged once:')
+    out = run_grid(real[real.date >= SPLIT], books, pick).assign(levels='real')
+    if fake is not None:
+        out = pd.concat([out, run_grid(fake[fake.date >= SPLIT], books, pick).assign(levels='fake')])
+    out.to_csv(f'{src}/rule_{a.family}_test.csv', index=False)
     print(out.round(1).to_string(index=False))
 
 

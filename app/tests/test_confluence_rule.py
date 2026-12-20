@@ -36,3 +36,14 @@ def test_skip_when_entry_already_past_the_stop_and_one_position_at_a_time():
           {'tick': 4, 'side': 'above', 'level': 100.0}]
     trades = simulate(ev, bid, ask, target=25, stop=10, max_hold=100)
     assert [t['tick'] for t in trades] == [0, 4]          # tick-2 signal arrives while in a trade
+
+
+def test_select_edge_confirmation_shifts_entry_and_drops_short_stays():
+    import pandas as pd
+    from backtest.confluence_rule import select
+    ev = pd.DataFrame([dict(date='d', weeks=1, side='above', agree=2, tick=100, run=50, level=1.0),
+                       dict(date='d', weeks=4, side='above', agree=0, tick=300, run=200, level=1.0)])
+    s = select(ev, dict(agree=1, weeks=0, confirm=60))
+    assert s.empty                                   # agree=2 one stayed only 50 ticks
+    s = select(ev, dict(agree=0, weeks=4, confirm=60))
+    assert s.tick.tolist() == [360]
