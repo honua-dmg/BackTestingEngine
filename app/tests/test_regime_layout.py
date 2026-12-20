@@ -220,3 +220,20 @@ def test_value_levels_poc_and_value_area():
     final = hist.copy(); final[7] += 30
     poc, val, vah = value_levels(final, 100, np.array([107.0, 104.0]), np.array([30.0, 0.0]), every=1)
     assert poc.tolist() == [107, 107] and vah[0] == 107
+
+
+def test_confluence_count_other_lookbacks_only():
+    from backtest.regime_layout import confluence_count
+    lines = {(1, 'poc'): np.array([100.]), (1, 'vah'): np.array([103.]),     # same lookback: ignored
+             (2, 'bot'): np.array([104.]), (3, 'val'): np.array([96.]), (4, 'top'): np.array([120.]),
+             (4, 'poc'): np.array([np.nan])}
+    assert confluence_count(0, 100.0, lines, exclude_w=1) == 2              # lookbacks 2 and 3 within 5
+    assert confluence_count(0, 120.0, lines, exclude_w=4) == 0
+
+
+def test_confluence_visits_one_event_per_tick():
+    from backtest.regime_layout import confluence_visits
+    ltp = np.array([140., 124., 136., 136.])
+    lines = {(1, 'poc'): np.full(4, 120.), (2, 'top'): np.full(4, 121.)}    # both hit at tick 1
+    ev = [e for e in confluence_visits('2026-12-15', ltp, lines) if e['kind'] == 'real']
+    assert len(ev) == 1 and ev[0]['conf'] == 1 and ev[0]['outcome_sym'] == 'back'

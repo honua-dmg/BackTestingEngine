@@ -372,6 +372,37 @@ def value_levels(final_total, base, ltp, today_vol, every=20, va=0.7):
     return poc, val, vah
 
 
+def confluence_count(t, price, lines, exclude_w, tol=TOUCH):
+    """How many lookbacks other than `exclude_w` have any line within `tol` of price at t."""
+    near = {W for (W, _), arr in lines.items()
+            if W != exclude_w and t < len(arr) and not np.isnan(arr[t]) and abs(arr[t] - price) <= tol}
+    return len(near)
+
+
+def confluence_visits(E, ltp, lines):
+    """Visits to every line (band edges, POC, VAL, VAH of each lookback), one event per
+    tick tagged with its strongest confluence: how many other lookbacks have a line
+    within TOUCH. Fakes shift the whole day's line set together, so confluence
+    structure is kept at meaningless prices."""
+    real = {k: (a, a) for k, a in lines.items()}
+    out = []
+    for kind, d in (('real', 0), ('fake_up', 1), ('fake_down', -1)):
+        off = fake_offset(E, 0, d, 0.0) if d else 0.0
+        shifted = {k: a + off for k, a in lines.items()}
+        best = {}
+        for (W, name), arr in shifted.items():
+            n = min(len(ltp), len(arr))
+            for v in scan_visits(ltp[:n], arr[:n], arr[:n]):
+                t = v['tick']
+                c = confluence_count(t, arr[t], shifted, W)
+                if t not in best or c > best[t]['conf']:
+                    best[t] = {'date': E, 'kind': kind, 'tick': t, 'side': v['side'], 'line': f'{W}:{name}',
+                               'conf': c, 'outcome_sym': v['outcome_sym'],
+                               'near_real': bool(d) and near_real(t, ltp[t], real)}
+        out += best.values()
+    return out
+
+
 def exit_attempts(ltp, bot, top, min_inside=1, turn=TURN):
     """Price that sat strictly inside the band for >= min_inside ticks in a row and then
     touches an edge: up into lime (top) or down into brown (bot). Outcome against the
@@ -489,7 +520,12 @@ def run_day(args):
     stdv = [] if ltp is None else (
         [{'level': 'va', **v} for v in band_visits(E, ltp, {W: (l[1], l[2]) for W, l in std.items()}, zw)] +
         [{'level': 'poc', **v} for v in band_visits(E, ltp, {W: (l[0], l[0]) for W, l in std.items()}, zw)])
-    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv
+    lines = {}
+    for W in bands:
+        lines.update({(W, 'bot'): bands[W][0], (W, 'top'): bands[W][1], (W, 'poc'): std[W][0],
+                      (W, 'val'): std[W][1], (W, 'vah'): std[W][2]})
+    conf = confluence_visits(E, ltp, lines) if ltp is not None else []
+    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv, conf
 
 
 def good_dates():
@@ -612,12 +648,13 @@ def main():
         results = list(pool.imap(run_day, [(i, dates, a.min_run) for i in idx]))
     out = f'{OUT_DIR}/hold{a.min_run}'
     os.makedirs(out, exist_ok=True)
-    df = pd.DataFrame([r for rows, _, _, _, _ in results for r in rows])
-    bv = pd.DataFrame([v for _, _, vs, _, _ in results for v in vs])
+    df = pd.DataFrame([r for rows, *_ in results for r in rows])
+    bv = pd.DataFrame([v for _, _, vs, *_ in results for v in vs])
     bv.to_csv(f'{out}/band_visits.csv', index=False)
-    pd.DataFrame([e for _, _, _, ex, _ in results for e in ex]).to_csv(f'{out}/band_exits.csv', index=False)
-    pd.DataFrame([v for *_, sv in results for v in sv]).to_csv(f'{out}/std_visits.csv', index=False)
-    pd.DataFrame([e for _, ev, _, _, _ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
+    pd.DataFrame([e for _, _, _, ex, *_ in results for e in ex]).to_csv(f'{out}/band_exits.csv', index=False)
+    pd.DataFrame([v for r in results for v in r[4]]).to_csv(f'{out}/std_visits.csv', index=False)
+    pd.DataFrame([v for r in results for v in r[5]]).to_csv(f'{out}/confluence.csv', index=False)
+    pd.DataFrame([e for _, ev, *_ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
     df.to_csv(f'{out}/regime_layout.csv', index=False)
     plot(df, out)
     plot_gap(df, out)
