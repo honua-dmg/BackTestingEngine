@@ -194,3 +194,17 @@ def test_day_indices_and_empty_pair_table():
                             z_1='lime', z_2='none', z_3='none', z_4='none', outcome_sym='back')])
     t = pair_table(bv)
     assert t.empty and {'A', 'B', 'state', 'kind', 'n', 'back_rate', 'ci'} <= set(t.columns)
+
+
+def test_exit_attempts_from_inside_the_band():
+    from backtest.regime_layout import exit_attempts
+    bot, top = np.full(8, 100.), np.full(8, 120.)
+    # inside 3 ticks, touches lime edge (120), runs to 135 -> rally up
+    e = exit_attempts(np.array([110., 112., 115., 120., 128., 135., 135., 135.]), bot, top, min_inside=3)
+    assert [(x['dir'], x['outcome'], x['inside']) for x in e] == [('up', 'rally', 3)]
+    # touches brown edge (100), falls back to 115 -> fail
+    e = exit_attempts(np.array([110., 110., 110., 100., 95., 108., 115., 115.]), bot, top, min_inside=3)
+    assert [(x['dir'], x['outcome']) for x in e] == [('down', 'fail')]
+    # too short inside -> not counted; starts outside -> not counted
+    assert exit_attempts(np.array([110., 120., 136., 136., 136., 136., 136., 136.]), bot, top, min_inside=3) == []
+    assert exit_attempts(np.array([130., 125., 120., 136., 136., 136., 136., 136.]), bot, top, min_inside=1) == []

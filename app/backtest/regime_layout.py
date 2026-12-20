@@ -349,6 +349,52 @@ def band_visits(E, ltp, bands, zones=None):
     return out
 
 
+def exit_attempts(ltp, bot, top, min_inside=1, turn=TURN):
+    """Price that sat strictly inside the band for >= min_inside ticks in a row and then
+    touches an edge: up into lime (top) or down into brown (bot). Outcome against the
+    edge at the touch: 'rally' = `turn` further into that zone first, 'fail' = `turn`
+    back toward the band first, else 'unresolved'. NaN-band ticks are skipped."""
+    out, inside = [], 0
+    for t in range(len(ltp)):
+        lo, hi, p = bot[t], top[t], ltp[t]
+        if np.isnan(lo) or np.isnan(hi):
+            continue
+        if lo < p < hi:
+            inside += 1
+            continue
+        if inside >= min_inside:
+            up = p >= hi
+            edge, sign = (hi, 1) if up else (lo, -1)
+            outcome = 'unresolved'
+            for q in ltp[t:]:
+                if sign * (q - edge) >= turn:
+                    outcome = 'rally'
+                    break
+                if sign * (edge - q) >= turn:
+                    outcome = 'fail'
+                    break
+            out.append({'tick': t, 'dir': 'up' if up else 'down', 'inside': inside, 'outcome': outcome})
+        inside = 0
+    return out
+
+
+def band_exits(E, ltp, bands):
+    """exit_attempts on each lookback's real band and its two fake copies."""
+    out = []
+    for W, (bot, top) in bands.items():
+        n = min(len(ltp), len(bot))
+        width = top[:n] - bot[:n]
+        if np.all(np.isnan(width)):
+            continue
+        med = float(np.nanmedian(width))
+        for kind, off in {'real': 0.0, 'fake_up': fake_offset(E, W, 1, med),
+                          'fake_down': fake_offset(E, W, -1, med)}.items():
+            for e in exit_attempts(ltp[:n], bot[:n] + off, top[:n] + off):
+                out.append({'date': E, 'weeks': W, 'kind': kind,
+                            'near_real': kind != 'real' and near_real(e['tick'], ltp[e['tick']], bands), **e})
+    return out
+
+
 ZONE_NAME = {LIME_Z: 'lime', BROWN_Z: 'brown', TRANS_Z: 'transition', OTHER_Z: 'other'}
 
 
@@ -412,7 +458,8 @@ def run_day(args):
                 ltp = inst.ltpdf[:inst.curr_time_idx, 0].copy()
     print(f"[regime_layout] {E} done", flush=True)
     visits = band_visits(E, ltp, bands, {W: zones[W][0] for W in bands}) if ltp is not None else []
-    return out, nested_events(E, zones, min_run=min_run), visits
+    exits = band_exits(E, ltp, bands) if ltp is not None else []
+    return out, nested_events(E, zones, min_run=min_run), visits, exits
 
 
 def good_dates():
@@ -535,10 +582,11 @@ def main():
         results = list(pool.imap(run_day, [(i, dates, a.min_run) for i in idx]))
     out = f'{OUT_DIR}/hold{a.min_run}'
     os.makedirs(out, exist_ok=True)
-    df = pd.DataFrame([r for rows, _, _ in results for r in rows])
-    bv = pd.DataFrame([v for _, _, vs in results for v in vs])
+    df = pd.DataFrame([r for rows, _, _, _ in results for r in rows])
+    bv = pd.DataFrame([v for _, _, vs, _ in results for v in vs])
     bv.to_csv(f'{out}/band_visits.csv', index=False)
-    pd.DataFrame([e for _, ev, _ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
+    pd.DataFrame([e for _, _, _, ex in results for e in ex]).to_csv(f'{out}/band_exits.csv', index=False)
+    pd.DataFrame([e for _, ev, _, _ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
     df.to_csv(f'{out}/regime_layout.csv', index=False)
     plot(df, out)
     plot_gap(df, out)
