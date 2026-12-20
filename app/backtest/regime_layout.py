@@ -20,6 +20,7 @@ import pandas as pd
 
 from config import EXCHANGE, FILEPATH, STOCKS
 from StockAnalyser import Delta_analysis
+from cleanData import Algo1
 from backtest.simulator import read_tick_csv
 from live.delta_graph import _combined_codes
 from live.multiday import _profile_path, start_day, volume_profile
@@ -419,6 +420,39 @@ def confluence_visits(E, ltp, lines):
     return out
 
 
+CHECKPOINTS = [15, 30, 60, 120]        # minutes after the 09:15 open
+
+
+def checkpoint_rows(times, minutes):
+    """{minute: first row at or after 09:15 + minute} for the minutes the day reaches."""
+    out = {}
+    for m in minutes:
+        h, mm = divmod(9 * 60 + 15 + m, 60)
+        t = f'{h:02d}:{mm:02d}:00'
+        r = next((i for i, x in enumerate(times) if x >= t), None)
+        if r is not None:
+            out[m] = r
+    return out
+
+
+def label_zone(zone, top, bot):
+    """One label per row: the strips first, else lime/brown/transition/other."""
+    return 'top' if top else 'bottom' if bot else ZONE_NAME[int(zone)]
+
+
+def row_times(ticks):
+    """Timestamp of each row: one row per tick the cleaner turns into a trade."""
+    c, out = Algo1(), []
+    for m in ticks:
+        try:
+            f = c.transform(m)
+        except (TypeError, AttributeError, KeyError):
+            continue
+        if f is not None:
+            out.append(str(m['timestamp']))
+    return out
+
+
 def edge_entries(mask, level, min_out=30):
     """Ticks where `mask` turns on after at least `min_out` ticks off: the start of each
     stay, its length (`run`) and `level` at that tick."""
@@ -583,7 +617,15 @@ def run_day(args):
         lines.update({(W, 'bot'): bands[W][0], (W, 'top'): bands[W][1], (W, 'poc'): std[W][0],
                       (W, 'val'): std[W][1], (W, 'vah'): std[W][2]})
     conf = confluence_visits(E, ltp, lines) if ltp is not None else []
-    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv, conf, edge_events(E, edges)
+    dz = []
+    if ltp is not None:
+        cp = checkpoint_rows(row_times(ticks), CHECKPOINTS)
+        for W in bands:
+            for m, r in cp.items():
+                if r < len(zones[W][0]):
+                    dz.append({'date': E, 'weeks': W, 'minute': m, 'row': r, 'ltp': float(ltp[r]),
+                               'zone': label_zone(zones[W][0][r], edges[W][0][r], edges[W][2][r])})
+    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv, conf, edge_events(E, edges), dz
 
 
 def good_dates():
@@ -713,6 +755,7 @@ def main():
     pd.DataFrame([v for r in results for v in r[4]]).to_csv(f'{out}/std_visits.csv', index=False)
     pd.DataFrame([v for r in results for v in r[5]]).to_csv(f'{out}/confluence.csv', index=False)
     pd.DataFrame([v for r in results for v in r[6]]).to_csv(f'{out}/edge_events.csv', index=False)
+    pd.DataFrame([v for r in results for v in r[7]]).to_csv(f'{out}/day_zones.csv', index=False)
     pd.DataFrame([e for _, ev, *_ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
     df.to_csv(f'{out}/regime_layout.csv', index=False)
     plot(df, out)

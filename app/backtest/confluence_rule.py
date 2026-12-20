@@ -89,6 +89,10 @@ FAMILIES = {
                  grid=dict(target=[20, 30, 45, 60, 90], stop=[10, 20, 35, 50], max_hold=[300, 1000, 3000],
                            conf=[0, 1, 2])),
     # follow price into a lookback's top/bottom strip (new window extreme)
+    # one trade a day: read a lookback's zone at a checkpoint, hold to the close or a wide stop
+    'daily': dict(file='day_zones.csv',
+                  grid=dict(minute=[15, 30, 60, 120], weeks=[1, 2, 3, 4], mode=['trend', 'edge', 'revert'],
+                            stop=[10 ** 6, 50, 100], target=[10 ** 6], max_hold=[10 ** 6])),
     'edge': dict(file='edge_events.csv',
                  grid=dict(target=[40, 80, 150, 300], stop=[0, 15, 40], max_hold=[1000, 3000, 10 ** 6],
                            agree=[0, 1, 2, 3], confirm=[0, 60], weeks=[0, 1, 4])),
@@ -101,6 +105,11 @@ def select(ev, p):
     only if price is still in the strip then."""
     if 'conf' in p:
         return ev[ev.conf >= p['conf']]
+    if 'mode' in p:
+        up, down = {'trend': ({'top', 'lime'}, {'bottom', 'brown'}), 'edge': ({'top'}, {'bottom'}),
+                    'revert': ({'bottom', 'brown'}, {'top', 'lime'})}[p['mode']]
+        ev = ev[(ev.minute == p['minute']) & (ev.weeks == p['weeks']) & ev.zone.isin(up | down)]
+        return ev.assign(tick=ev.row, level=ev.ltp, side=np.where(ev.zone.isin(up), 'above', 'below'))
     ev = ev[ev.agree >= p['agree']]
     if p['weeks']:
         ev = ev[ev.weeks == p['weeks']]

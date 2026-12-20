@@ -257,3 +257,11 @@ def test_edge_entries_after_time_outside():
     e = edge_entries(m, lvl, min_out=3)
     # tick 3 (3 rows outside before), tick 7 skipped (only 1 outside), tick 12 (3 outside)
     assert [(x['tick'], x['run'], x['level']) for x in e] == [(3, 3, 103.0), (12, 1, 112.0)]
+
+
+def test_checkpoint_rows_and_day_zone_labels():
+    from backtest.regime_layout import checkpoint_rows, label_zone
+    times = ['09:15:01', '09:29:59', '09:30:00', '09:44:10', '10:16:00']
+    assert checkpoint_rows(times, [15, 30, 60, 300]) == {15: 2, 30: 4, 60: 4}   # 300 min never reached
+    assert label_zone(1, False, False) == 'lime' and label_zone(2, True, False) == 'top'
+    assert label_zone(2, False, True) == 'bottom' and label_zone(0, False, False) == 'transition'

@@ -47,3 +47,14 @@ def test_select_edge_confirmation_shifts_entry_and_drops_short_stays():
     assert s.empty                                   # agree=2 one stayed only 50 ticks
     s = select(ev, dict(agree=0, weeks=4, confirm=60))
     assert s.tick.tolist() == [360]
+
+
+def test_select_daily_maps_zone_to_direction():
+    import pandas as pd
+    from backtest.confluence_rule import select
+    ev = pd.DataFrame([dict(date='d', weeks=2, minute=30, row=500, ltp=100.0, zone='lime'),
+                       dict(date='e', weeks=2, minute=30, row=400, ltp=90.0, zone='transition'),
+                       dict(date='f', weeks=2, minute=30, row=450, ltp=95.0, zone='bottom')])
+    s = select(ev, dict(minute=30, weeks=2, mode='trend'))
+    assert s[['tick', 'side', 'level']].values.tolist() == [[500, 'above', 100.0], [450, 'below', 95.0]]
+    assert select(ev, dict(minute=30, weeks=2, mode='revert')).side.tolist() == ['below', 'above']
