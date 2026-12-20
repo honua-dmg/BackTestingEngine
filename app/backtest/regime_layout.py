@@ -419,6 +419,47 @@ def confluence_visits(E, ltp, lines):
     return out
 
 
+def edge_entries(mask, level, min_out=30):
+    """Ticks where `mask` turns on after at least `min_out` ticks off: the start of each
+    stay, its length (`run`) and `level` at that tick."""
+    starts = np.r_[0, np.flatnonzero(np.diff(mask.astype(np.int8))) + 1]
+    lens = np.diff(np.r_[starts, len(mask)])
+    out = []
+    for i, (s_, n) in enumerate(zip(starts, lens)):
+        if mask[s_] and i > 0 and lens[i - 1] >= min_out:
+            out.append({'tick': int(s_), 'run': int(n), 'level': float(level[s_])})
+    return out
+
+
+def edge_masks(inst):
+    """Per row: LTP above every lime bin (top strip) / below every brown bin (bottom
+    strip), and the prices of lime's top and brown's bottom (the strip's inner edge)."""
+    rows = int(inst.curr_time_idx)
+    codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
+                            inst.highLow['sell'][:rows], inst.lowHigh['sell'][:rows])
+    cols = np.arange(codes.shape[1])
+    lime, brown = codes == LIME, codes == BROWN
+    lime_hi = np.where(lime, cols, -1).max(1)
+    brown_lo = np.where(brown, cols, np.iinfo(np.int32).max).min(1)
+    c = np.clip(inst.ltpdf[:rows, 0].astype(int) - inst.base_ltp, 0, codes.shape[1] - 1)
+    top = lime.any(1) & (c > lime_hi)
+    bot = brown.any(1) & (c < brown_lo)
+    return top, inst.base_ltp + lime_hi.astype(float), bot, inst.base_ltp + brown_lo.astype(float)
+
+
+def edge_events(E, edges, min_out=30):
+    """Entries into each lookback's top/bottom strip, with how many other lookbacks are
+    in the same-side strip at that tick ('agree'). Top = 'above' (long), bottom = short."""
+    out = []
+    for W, (top, top_lvl, bot, bot_lvl) in edges.items():
+        for side, mask, lvl, k in (('above', top, top_lvl, 0), ('below', bot, bot_lvl, 2)):
+            for e in edge_entries(mask, lvl, min_out):
+                t = e['tick']
+                agree = sum(1 for V, m in edges.items() if V != W and t < len(m[k]) and m[k][t])
+                out.append({'date': E, 'weeks': W, 'side': side, 'agree': agree, **e})
+    return out
+
+
 def exit_attempts(ltp, bot, top, min_inside=1, turn=TURN):
     """Price that sat strictly inside the band for >= min_inside ticks in a row and then
     touches an edge: up into lime (top) or down into brown (bot). Outcome against the
@@ -505,7 +546,7 @@ def nested_events(E, zones, near=10, min_run=MIN_RUN):
 
 def run_day(args):
     i, dates, min_run = args
-    E, ticks, out, zones, bands, ltp, std = dates[i], day_records(dates[i]), [], {}, {}, None, {}
+    E, ticks, out, zones, bands, ltp, std, edges = dates[i], day_records(dates[i]), [], {}, {}, None, {}, {}
     for W in WEEKS:
         start = week_start(E, W) if W else E
         if start < dates[0]:
@@ -525,6 +566,7 @@ def run_day(args):
             zones[W] = row_zones(inst)
             if W:
                 bands[W] = band_edges(inst)
+                edges[W] = edge_masks(inst)
                 rows_ = inst.curr_time_idx
                 std[W] = value_levels(inst.aggdf_buy + inst.aggdf_sell, inst.base_ltp, inst.ltpdf[:rows_, 0],
                                       inst.ltpdf[:rows_, 1] + inst.ltpdf[:rows_, 2])
@@ -541,7 +583,7 @@ def run_day(args):
         lines.update({(W, 'bot'): bands[W][0], (W, 'top'): bands[W][1], (W, 'poc'): std[W][0],
                       (W, 'val'): std[W][1], (W, 'vah'): std[W][2]})
     conf = confluence_visits(E, ltp, lines) if ltp is not None else []
-    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv, conf
+    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv, conf, edge_events(E, edges)
 
 
 def good_dates():
@@ -670,6 +712,7 @@ def main():
     pd.DataFrame([e for _, _, _, ex, *_ in results for e in ex]).to_csv(f'{out}/band_exits.csv', index=False)
     pd.DataFrame([v for r in results for v in r[4]]).to_csv(f'{out}/std_visits.csv', index=False)
     pd.DataFrame([v for r in results for v in r[5]]).to_csv(f'{out}/confluence.csv', index=False)
+    pd.DataFrame([v for r in results for v in r[6]]).to_csv(f'{out}/edge_events.csv', index=False)
     pd.DataFrame([e for _, ev, *_ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
     df.to_csv(f'{out}/regime_layout.csv', index=False)
     plot(df, out)

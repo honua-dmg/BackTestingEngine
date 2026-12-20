@@ -248,3 +248,12 @@ def test_confluence_visits_record_which_line_types_meet():
     lines = {(1, 'poc'): np.full(4, 120.), (2, 'poc'): np.full(4, 118.)}
     ev = [e for e in confluence_visits('2026-12-15', ltp, lines) if e['kind'] == 'real']
     assert ev[0]['combo'] == 'poc+poc'
+
+
+def test_edge_entries_after_time_outside():
+    from backtest.regime_layout import edge_entries
+    m = np.array([0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1], dtype=bool)
+    lvl = np.arange(13, dtype=float) + 100
+    e = edge_entries(m, lvl, min_out=3)
+    # tick 3 (3 rows outside before), tick 7 skipped (only 1 outside), tick 12 (3 outside)
+    assert [(x['tick'], x['run'], x['level']) for x in e] == [(3, 3, 103.0), (12, 1, 112.0)]
