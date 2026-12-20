@@ -237,3 +237,14 @@ def test_confluence_visits_one_event_per_tick():
     lines = {(1, 'poc'): np.full(4, 120.), (2, 'top'): np.full(4, 121.)}    # both hit at tick 1
     ev = [e for e in confluence_visits('2026-12-15', ltp, lines) if e['kind'] == 'real']
     assert len(ev) == 1 and ev[0]['conf'] == 1 and ev[0]['outcome_sym'] == 'back'
+
+
+def test_confluence_visits_record_which_line_types_meet():
+    from backtest.regime_layout import confluence_visits
+    ltp = np.array([140., 124., 136., 136.])
+    lines = {(1, 'poc'): np.full(4, 120.), (2, 'top'): np.full(4, 121.), (3, 'vah'): np.full(4, 200.)}
+    ev = [e for e in confluence_visits('2026-12-15', ltp, lines) if e['kind'] == 'real']
+    assert ev[0]['combo'] == 'edge+poc'
+    lines = {(1, 'poc'): np.full(4, 120.), (2, 'poc'): np.full(4, 118.)}
+    ev = [e for e in confluence_visits('2026-12-15', ltp, lines) if e['kind'] == 'real']
+    assert ev[0]['combo'] == 'poc+poc'

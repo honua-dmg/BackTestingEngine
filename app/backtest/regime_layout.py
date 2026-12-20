@@ -379,6 +379,20 @@ def confluence_count(t, price, lines, exclude_w, tol=TOUCH):
     return len(near)
 
 
+LINE_KIND = {'bot': 'edge', 'top': 'edge', 'poc': 'poc', 'val': 'va', 'vah': 'va'}
+
+
+def nearby_lines(t, price, lines, exclude_w, tol=TOUCH):
+    """{lookback: name of its nearest line} for other lookbacks with a line within tol."""
+    out = {}
+    for (W, name), arr in lines.items():
+        if W == exclude_w or t >= len(arr) or np.isnan(arr[t]) or abs(arr[t] - price) > tol:
+            continue
+        if W not in out or abs(arr[t] - price) < abs(lines[(W, out[W])][t] - price):
+            out[W] = name
+    return out
+
+
 def confluence_visits(E, ltp, lines):
     """Visits to every line (band edges, POC, VAL, VAH of each lookback), one event per
     tick tagged with its strongest confluence: how many other lookbacks have a line
@@ -394,10 +408,12 @@ def confluence_visits(E, ltp, lines):
             n = min(len(ltp), len(arr))
             for v in scan_visits(ltp[:n], arr[:n], arr[:n]):
                 t = v['tick']
-                c = confluence_count(t, arr[t], shifted, W)
+                near = nearby_lines(t, arr[t], shifted, W)
+                c = len(near)
                 if t not in best or c > best[t]['conf']:
                     best[t] = {'date': E, 'kind': kind, 'tick': t, 'side': v['side'], 'line': f'{W}:{name}',
                                'conf': c, 'outcome_sym': v['outcome_sym'],
+                               'combo': '+'.join(sorted([LINE_KIND[name]] + [LINE_KIND[x] for x in near.values()])),
                                'near_real': bool(d) and near_real(t, ltp[t], real)}
         out += best.values()
     return out
