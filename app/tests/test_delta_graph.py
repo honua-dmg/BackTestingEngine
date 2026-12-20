@@ -68,13 +68,20 @@ def test_align_markers_lines_and_status():
     rule = AlignRule()
     rule.pos = {'side': 'short', 'entry': 200.0, 'target': 190.0, 'stop': 300.0, 'entry_row': 5}
     events = [{'type': 'entry', 'row': 3, 'price': 150.0, 'side': 'long', 'date': '2026-12-15'},
-              {'type': 'exit', 'row': 4, 'price': 160.0, 'side': 'long', 'reason': 'target', 'date': '2026-12-15'},
+              {'type': 'exit', 'row': 4, 'price': 160.0, 'side': 'long', 'reason': 'target', 'pnl': 10.0,
+               'entry_row': 3, 'date': '2026-12-15'},
               {'type': 'entry', 'row': 5, 'price': 200.0, 'side': 'short', 'date': '2026-12-15'}]
     _draw_align(w, inst, SimpleNamespace(events=events, rule=rule))
     assert w['align_long'].getData()[0].tolist() == [103] and w['align_short'].getData()[0].tolist() == [105]
     assert w['align_exit'].getData()[1].tolist() == [160.0]
     assert w['align_target'].isVisible() and w['align_target'].value() == 190.0
     assert w['align_stop'].value() == 300.0 and 'SHORT' in w['align_label'].text
+    xs, ys = w['align_path_win'].getData()
+    assert xs.tolist() == [103, 104] and ys.tolist() == [150.0, 160.0]      # winning long: entry -> exit
+    assert w['align_path_loss'].getData()[0] is None or len(w['align_path_loss'].getData()[0]) == 0
+    assert [t.toPlainText() for t in w['align_texts']] == ['target +10']
+    _draw_align(w, SimpleNamespace(day_starts={'2026-12-15': 500}), SimpleNamespace(events=events, rule=rule))
+    assert w['align_texts'][0].pos().x() == 504                          # moved with the shown instance
     rule.pos = None
     _draw_align(w, inst, SimpleNamespace(events=events, rule=rule))
     assert not w['align_target'].isVisible() and 'flat' in w['align_label'].text

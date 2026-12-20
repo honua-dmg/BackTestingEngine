@@ -112,15 +112,25 @@ class AlignRule:
         return e
 
     def finish(self, row, px):
-        """End of data: close an open trade ('eod')."""
+        """End of data: close an open trade ('eod'). A trade entered on the last row
+        never had a row to exit on; the backtest skips it, so it's dropped here too."""
         self.pending = None
+        if self.pos is not None and self.pos['entry_row'] == row:
+            self.pos, self.trades = None, self.trades - 1
+            return []
         return [self._exit(row, px, 'eod')] if self.pos is not None else []
 
     def status(self):
-        pos = (f"{self.pos['side'].upper()} from {self.pos['entry']:.0f} -> target {self.pos['target']:.0f}, "
-               f"stop {self.pos['stop']:.0f}") if self.pos else 'flat'
+        p = self.pos          # read once: the consumer thread may close it meanwhile
+        pos = (f"{p['side'].upper()} from {p['entry']:.0f} -> target {p['target']:.0f}, "
+               f"stop {p['stop']:.0f}") if p else 'flat'
         inv = ', '.join(f'{W}wk' for W in self.inverted) or 'none'
         return f"align score {self.score:+d} | {pos} | trades today {self.trades}/{self.cap} | inverted: {inv}"
+
+
+def _edges_for(inst, rows):
+    """(lime bottom, brown top) per row for a slice of an instance's rows."""
+    return zone_edges(_row_codes(inst, rows), inst.base_ltp)
 
 
 def _row_codes(inst, rows):
@@ -132,45 +142,69 @@ def _row_codes(inst, rows):
 def replay(insts, date):
     """Run the rule over `date`'s rows of the Wednesday lookback instances {W: inst}.
     Returns .events and .rule (what delta_graph draws); event rows are rows of the day."""
-    first = {W: i.day_starts.get(date, 0) for W, i in insts.items()}
+    first = {W: i.day_starts[date] for W, i in insts.items()}
     n = min(i.curr_time_idx - first[W] for W, i in insts.items())
-    edges = {W: zone_edges(_row_codes(i, slice(first[W], first[W] + n)), i.base_ltp) for W, i in insts.items()}
+    edges = {W: _edges_for(i, slice(first[W], first[W] + n)) for W, i in insts.items()}
     some = next(iter(insts))
     ltp = insts[some].ltpdf[first[some]:first[some] + n, 0]
     rule, events = AlignRule(), []
     for t in range(n):
         events += rule.step(t, ltp[t], ltp[t], {W: e[0][t] for W, e in edges.items()},
                             {W: e[1][t] for W, e in edges.items()})
-    events += rule.finish(n - 1, ltp[n - 1]) if n else []
+    if n:
+        dangling = rule.pos is not None and rule.pos['entry_row'] == n - 1
+        events += rule.finish(n - 1, ltp[n - 1])
+        if dangling:
+            events = [e for e in events if not (e['type'] == 'entry' and e['row'] == n - 1)]
     from types import SimpleNamespace
     return SimpleNamespace(events=[{**e, 'date': date} for e in events], rule=rule)
 
 
 class AlignLive:
-    """Consumer extra: after the lookback feeds have parsed a tick, read the newest
-    row of each Wednesday lookback, step the rule, publish events."""
+    """Consumer extra, fed after the lookback feeds. Steps the rule once per new row
+    of today, counted from today's start in each lookback, up to the fewest rows all
+    four have (feeds replay different numbers of yesterday rows; quote-only ticks add
+    no row). Rows parsed before the history finished loading are stepped on the
+    first call (catch-up), so the quiet window and the cap match the backtest;
+    their events carry live=False."""
 
     def __init__(self, feeds, today, publish=None):
         self.feeds, self.today, self.publish = feeds, today, publish   # feeds: {W: MultiDayFeed}
-        self.rule, self.events = AlignRule(), []
+        self.rule, self.events, self.next_row = AlignRule(), [], 0
 
     def parse(self, _tick):
         insts = {W: f.instance for W, f in self.feeds.items()}
-        if any(i is None or self.today not in i.day_starts for i in insts.values()):
-            return                                     # history still loading
-        rows = {W: i.curr_time_idx - 1 for W, i in insts.items()}
-        if len(set(rows.values())) != 1:
-            return                                     # a feed hasn't parsed this tick yet
-        lime, brown = {}, {}
-        for W, i in insts.items():
-            lo, hi = zone_edges(_row_codes(i, slice(rows[W], rows[W] + 1)), i.base_ltp)
-            lime[W], brown[W] = lo[0], hi[0]
-        some = next(iter(insts))
-        day_row = rows[some] - insts[some].day_starts[self.today]
-        ltp = float(insts[some].ltpdf[rows[some], 0])
-        for e in self.rule.step(day_row, ltp, ltp, lime, brown):
-            e['date'] = self.today
-            self.events.append(e)
-            logging.info(f"[ALIGN] {e}")
-            if self.publish:
+        if len(insts) < len(WEEKS) or any(i is None or self.today not in i.day_starts for i in insts.values()):
+            return                                     # a window missing or history still loading
+        n = min(i.curr_time_idx - i.day_starts[self.today] for i in insts.values())
+        if n <= self.next_row:
+            return                                     # no new row in every lookback yet
+        a = self.next_row
+        edges = {W: _edges_for(i, slice(i.day_starts[self.today] + a, i.day_starts[self.today] + n))
+                 for W, i in insts.items()}
+        some = insts[WEEKS[0]]
+        ltp = some.ltpdf[some.day_starts[self.today] + a:some.day_starts[self.today] + n, 0]
+        for k in range(n - a):
+            t = a + k
+            for e in self.rule.step(t, float(ltp[k]), float(ltp[k]), {W: e[0][k] for W, e in edges.items()},
+                                    {W: e[1][k] for W, e in edges.items()}):
+                self._emit({**e, 'date': self.today, 'live': t == n - 1})
+        self.next_row = n
+
+    def close(self):
+        """End of session: close an open trade at the last row ('eod')."""
+        some = self.feeds.get(WEEKS[0])
+        if self.next_row and some is not None and some.instance is not None:
+            i = some.instance
+            px = float(i.ltpdf[i.day_starts[self.today] + self.next_row - 1, 0])
+            for e in self.rule.finish(self.next_row - 1, px):
+                self._emit({**e, 'date': self.today, 'live': True})
+
+    def _emit(self, e):
+        self.events.append(e)
+        logging.info(f"[ALIGN] {e}")
+        if self.publish:
+            try:
                 self.publish(e)
+            except Exception as err:
+                logging.error(f"[ALIGN] publish failed: {err}")

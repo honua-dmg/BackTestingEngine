@@ -114,28 +114,52 @@ def test_live_setup_merges_wednesdays_and_maps_feeds():
                                            3: 'feed2026-11-25', 4: 'feed2026-11-18'}
 
 
-def test_align_live_steps_once_all_feeds_have_the_tick():
+def _stub_feeds(offsets, n_today, monkeypatch):
+    """Four lookback stubs whose today-rows start at different offsets; lime/brown
+    per today-row: quiet until row 30, then all four lime (short signal at 30)."""
     from types import SimpleNamespace
-    from live.align_signals import AlignLive
-    from StockAnalyser import Delta_analysis
-    from tests.test_multiday import _tick
-    today = '2026-12-15'
+    import live.align_signals as A
+    lime = np.full(200, 120.0); lime[30:] = 110.0
+    brown = np.full(200, 80.0)
+    ltp = np.full(200, 100.0); ltp[30:] = 115.0; ltp[31] = 114.0
     insts = {}
-    for W in (1, 2, 3, 4):
-        i = Delta_analysis()
-        i.day_starts[today] = 0
-        insts[W] = i
-    feeds = {W: SimpleNamespace(instance=i) for W, i in insts.items()}
-    published = []
-    live = AlignLive(feeds, today, publish=published.append)
-    ticks = [_tick(100 * (n + 1), 500.0 + (n % 5), bool(n % 2)) for n in range(40)]
-    for t in ticks:
+    for W, off in zip((1, 2, 3, 4), offsets):
+        full_ltp = np.r_[np.full(off, 50.0), ltp]
+        insts[W] = SimpleNamespace(day_starts={'d': off}, curr_time_idx=off + n_today, base_ltp=0,
+                                   ltpdf=np.c_[full_ltp, np.zeros((len(full_ltp), 3))], off=off)
+    monkeypatch.setattr(A, '_edges_for', lambda inst, rows: (lime[rows.start - inst.off:rows.stop - inst.off],
+                                                              brown[rows.start - inst.off:rows.stop - inst.off]))
+    return insts, {W: SimpleNamespace(instance=i) for W, i in insts.items()}
+
+
+def test_align_live_steps_each_new_row_once(monkeypatch):
+    from live.align_signals import AlignLive
+    insts, feeds = _stub_feeds((0, 100, 100, 100), 0, monkeypatch)   # 1-week window replayed no yesterday
+    live = AlignLive(feeds, 'd')
+    for n in range(1, 40):
         for i in insts.values():
-            i.parse(t)
-        live.parse(t)
-    assert live.rule.status().startswith('align score')
-    assert published == live.events                  # every event goes out
-    insts[1].parse(ticks[0])                          # feeds out of step: no step taken
-    before = live.rule.score
-    live.parse(ticks[0])
-    assert live.rule.score == before
+            i.curr_time_idx = i.off + n
+        live.parse(None)
+        live.parse(None)                              # quote-only tick: no new row, no step
+    entries = [e for e in live.events if e['type'] == 'entry']
+    assert [(e['row'], e['price'], e['live']) for e in entries] == [(31, 114.0, True)]    # fills at t+1
+
+
+def test_align_live_catches_up_after_a_late_attach(monkeypatch):
+    from live.align_signals import AlignLive
+    insts, feeds = _stub_feeds((5, 5, 5, 5), 40, monkeypatch)        # history loaded at today-row 40
+    live = AlignLive(feeds, 'd')
+    live.parse(None)
+    assert [(e['type'], e['row'], e['live']) for e in live.events] == [('entry', 31, False)]
+    assert live.next_row == 40
+
+
+def test_finish_drops_a_trade_entered_on_the_last_row():
+    lime = {W: 110.0 for W in (1, 2, 3, 4)}
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    rule = AlignRule()
+    rows = _quiet(30) + [(115.0, 115.0, lime, brown), (114.0, 114.0, lime, brown)]
+    ev = []
+    for t, (l, p, a, b) in enumerate(rows):
+        ev += rule.step(t, l, p, a, b)
+    assert rule.finish(len(rows) - 1, 114.0) == [] and rule.pos is None    # backtest: 'skip'

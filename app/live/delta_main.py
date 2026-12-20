@@ -50,7 +50,8 @@ def run():
 
     instance = Delta_analysis()
     # Lookback instances: today on top of folded history, one per start date in
-    # lookback_starts.txt (repo root), or 1..4 weeks when it's missing/empty.
+    # lookback_starts.txt (repo root) plus the four Wednesday windows the alignment
+    # signals need (with an empty file, only those four).
     # The alignment signals need the four Wednesday windows; they're added to the
     # file's windows (same start dates collapse into one window).
     today = dt.date.today()
@@ -70,6 +71,7 @@ def run():
     except KeyboardInterrupt:
         logging.info("[MAIN] interrupted")
     finally:
+        align.close()   # an open alignment trade ends at the session's last row ('eod')
         r.set('end', 'true')
         producer_thread.join(timeout=5)
         consumer_thread.join(timeout=5)

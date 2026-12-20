@@ -5,6 +5,7 @@ ack/resume needed for a print-only view) -- simplest thing that works.
 """
 import logging
 import threading
+import time
 
 from config import r_live as r, EXCHANGE, STOCKS
 
@@ -30,7 +31,10 @@ def _format_align(fields: dict) -> str:
 
 
 def _dashboard_loop(stock: str) -> None:
-    streams = {f"{stock}:signals": "$", f"{stock}:align": "$"}   # only new messages from now on
+    # From now on, per stream. Not '$': that re-reads "newest" on every call, so a
+    # message landing between two calls on a quiet stream would be skipped.
+    now = f"{int(time.time() * 1000)}-0"
+    streams = {f"{stock}:signals": now, f"{stock}:align": now}
     logging.info(f"[DASHBOARD] watching {list(streams)}")
     while r.get('end') != 'true':
         resp = r.xread(streams, block=2000, count=10)

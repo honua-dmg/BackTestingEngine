@@ -182,12 +182,17 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
                              brush=pg.mkBrush(200, 0, 0, 200))
 
     # Alignment signals (live/align_signals.py): entries, exits, open-trade lines, status.
-    mk = lambda sym, color: pg.ScatterPlotItem(symbol=sym, size=16, brush=pg.mkBrush(color),
-                                               pen=pg.mkPen('k', width=1))
-    align_items = {'align_long': mk('t1', (0, 170, 0)), 'align_short': mk('t', (220, 0, 0)),
-                   'align_exit': mk('x', (0, 0, 0))}
-    for item in align_items.values():
-        item.setZValue(10)
+    mk = lambda sym, color, size=18, width=1.5: pg.ScatterPlotItem(
+        symbol=sym, size=size, brush=pg.mkBrush(color), pen=pg.mkPen('k', width=width))
+    # Exits: big gold cross with a thick outline, plus a dashed entry->exit path
+    # (green win / red loss) and a "reason pnl" label, so they read on any heatmap colour.
+    path = lambda color: pg.PlotDataItem([], [], connect='pairs',
+                                         pen=pg.mkPen(color=color, width=3, style=QtCore.Qt.PenStyle.DashLine))
+    align_items = {'align_path_win': path((0, 150, 0)), 'align_path_loss': path((220, 0, 0)),
+                   'align_long': mk('t1', (0, 170, 0)), 'align_short': mk('t', (220, 0, 0)),
+                   'align_exit': mk('x', (255, 215, 0), size=26, width=2.5)}
+    for z, item in enumerate(align_items.values()):
+        item.setZValue(10 + z)
         p_combined.addItem(item)
     for key, color in (('align_target', (255, 127, 14)), ('align_stop', (220, 0, 0))):
         align_items[key] = pg.InfiniteLine(angle=0, movable=False,
@@ -195,6 +200,7 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
         align_items[key].setVisible(False)
         p_combined.addItem(align_items[key])
     align_items['align_label'] = win_combined.addLabel('', row=2, col=0, justify='left')
+    align_items['align_texts'] = []
 
     comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = [], [], [], [], []
     if not combined_only:
@@ -405,12 +411,43 @@ def _draw_align(w, instance, align):
         pts[key][1].append(e['price'])
     for key, (xs, ys) in pts.items():
         w[key].setData(x=xs, y=ys)
+    _draw_exit_paths(w, starts, [e for e in list(align.events) if not starts or e.get('date') in starts])
     pos = align.rule.pos
     for key in ('align_target', 'align_stop'):
         w[key].setVisible(pos is not None)
         if pos is not None:
             w[key].setValue(pos['target' if key == 'align_target' else 'stop'])
     w['align_label'].setText(align.rule.status())
+
+
+def _draw_exit_paths(w, starts, events):
+    """Dashed entry->exit segment per closed trade (green win, red loss) and a
+    'reason pnl' label at each exit. Labels are rebuilt only when they change."""
+    entries = {(e.get('date'), e['row']): e['price'] for e in events if e['type'] == 'entry'}
+    win, loss, labels = ([], []), ([], []), []
+    for e in events:
+        if e['type'] != 'exit' or (e.get('date'), e.get('entry_row')) not in entries:
+            continue
+        off = starts.get(e.get('date'), 0)
+        seg = win if e.get('pnl', 0) > 0 else loss
+        seg[0].extend([off + e['entry_row'], off + e['row']])
+        seg[1].extend([entries[(e.get('date'), e['entry_row'])], e['price']])
+        labels.append((off + e['row'], e['price'], f"{e['reason']} {e.get('pnl', 0):+.0f}", e.get('pnl', 0) > 0))
+    w['align_path_win'].setData(*win)
+    w['align_path_loss'].setData(*loss)
+    if w.get('align_texts_key') == labels:      # same labels at the same spots (incl. after a dropdown switch)
+        return
+    w['align_texts_key'] = labels
+    for t in w['align_texts']:
+        w['p_combined'].removeItem(t)
+    w['align_texts'] = []
+    for x, y, text, good in labels:
+        t = pg.TextItem(text, color=(0, 110, 0) if good else (180, 0, 0), anchor=(0, 1.2),
+                        fill=pg.mkBrush(255, 255, 255, 210), border=pg.mkPen('k'))
+        t.setPos(x, y)
+        t.setZValue(30)
+        w['p_combined'].addItem(t)
+        w['align_texts'].append(t)
 
 
 def delta_graph(instance, multiday=None, align=None):
