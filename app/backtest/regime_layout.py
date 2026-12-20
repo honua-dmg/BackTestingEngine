@@ -420,6 +420,40 @@ def confluence_visits(E, ltp, lines):
     return out
 
 
+def features_from_codes(codes, base):
+    """Per row: cells per colour, lime's bottom / brown's top (price, NaN if absent),
+    gap between them, and the number of colour runs (ignoring transparent 16)."""
+    cols = np.arange(codes.shape[1])
+    lime, brown = codes == LIME, codes == BROWN
+    has_l, has_b = lime.any(1), brown.any(1)
+    lime_lo = np.where(has_l, np.where(lime, cols, 10 ** 9).min(1) + base, np.nan).astype(float)
+    brown_hi = np.where(has_b, np.where(brown, cols, -1).max(1) + base, np.nan).astype(float)
+    shown = codes != 16
+    change = (np.diff(codes.astype(np.int16), axis=1) != 0) & shown[:, 1:]
+    runs = shown[:, 0].astype(int) + (change & shown[:, 1:]).sum(1)
+    return {'lime_n': lime.sum(1), 'brown_n': brown.sum(1), 'pink_n': (codes == 8).sum(1),
+            'orange_n': (codes == 2).sum(1), 'lime_lo': lime_lo, 'brown_hi': brown_hi,
+            'gap': lime_lo - brown_hi - 1, 'runs': runs}
+
+
+TAPE_DIR = f"{FILEPATH}/experiments/feature_tape"
+
+
+def tape_features(inst, W):
+    """Zone features of one lookback's rows, keys prefixed w{W}_, plus the LTP."""
+    rows = int(inst.curr_time_idx)
+    codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
+                            inst.highLow['sell'][:rows], inst.lowHigh['sell'][:rows])
+    out = {f'w{W}_{k}': v.astype(np.float32) for k, v in features_from_codes(codes, inst.base_ltp).items()}
+    out['ltp'] = inst.ltpdf[:rows, 0].astype(np.float64)
+    return out
+
+
+def save_tape(E, tape):
+    os.makedirs(TAPE_DIR, exist_ok=True)
+    np.savez_compressed(f'{TAPE_DIR}/{E}.npz', **tape)
+
+
 CHECKPOINTS = [15, 30, 60, 120]        # minutes after the 09:15 open
 
 
@@ -580,7 +614,7 @@ def nested_events(E, zones, near=10, min_run=MIN_RUN):
 
 def run_day(args):
     i, dates, min_run = args
-    E, ticks, out, zones, bands, ltp, std, edges = dates[i], day_records(dates[i]), [], {}, {}, None, {}, {}
+    E, ticks, out, zones, bands, ltp, std, edges, tape = dates[i], day_records(dates[i]), [], {}, {}, None, {}, {}, {}
     for W in WEEKS:
         start = week_start(E, W) if W else E
         if start < dates[0]:
@@ -601,6 +635,7 @@ def run_day(args):
             if W:
                 bands[W] = band_edges(inst)
                 edges[W] = edge_masks(inst)
+                tape.update(tape_features(inst, W))
                 rows_ = inst.curr_time_idx
                 std[W] = value_levels(inst.aggdf_buy + inst.aggdf_sell, inst.base_ltp, inst.ltpdf[:rows_, 0],
                                       inst.ltpdf[:rows_, 1] + inst.ltpdf[:rows_, 2])
@@ -617,6 +652,8 @@ def run_day(args):
         lines.update({(W, 'bot'): bands[W][0], (W, 'top'): bands[W][1], (W, 'poc'): std[W][0],
                       (W, 'val'): std[W][1], (W, 'vah'): std[W][2]})
     conf = confluence_visits(E, ltp, lines) if ltp is not None else []
+    if tape:
+        save_tape(E, tape)
     dz = []
     if ltp is not None:
         cp = checkpoint_rows(row_times(ticks), CHECKPOINTS)

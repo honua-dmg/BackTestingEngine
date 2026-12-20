@@ -265,3 +265,14 @@ def test_checkpoint_rows_and_day_zone_labels():
     assert checkpoint_rows(times, [15, 30, 60, 300]) == {15: 2, 30: 4, 60: 4}   # 300 min never reached
     assert label_zone(1, False, False) == 'lime' and label_zone(2, True, False) == 'top'
     assert label_zone(2, False, True) == 'bottom' and label_zone(0, False, False) == 'transition'
+
+
+def test_features_from_codes():
+    from backtest.regime_layout import features_from_codes
+    codes = np.array([[10, 10, 8, 0, 5, 5, 5],
+                      [10, 2, 0, 5, 5, 0, 16]], dtype=np.uint8)
+    f = features_from_codes(codes, base=100)
+    assert f['lime_n'].tolist() == [3, 2] and f['brown_n'].tolist() == [2, 1]
+    assert f['pink_n'].tolist() == [1, 0] and f['orange_n'].tolist() == [0, 1]
+    assert f['lime_lo'].tolist() == [104, 103] and f['brown_hi'].tolist() == [101, 100]
+    assert f['gap'].tolist() == [2, 2] and f['runs'].tolist() == [4, 5]
