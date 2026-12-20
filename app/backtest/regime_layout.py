@@ -103,6 +103,22 @@ def empty_bins(arr):
     return int((arr[nz[0]:nz[-1] + 1] == 0).sum()) if nz.size else 0
 
 
+def edge_strip(codes, ltp_col):
+    """Per row: is the LTP on a code-0 cell above every lime bin or below every brown
+    bin (the top/bottom red strip), not a hole inside a band?"""
+    cols = np.arange(codes.shape[1])
+    lime, brown = codes == LIME, codes == BROWN
+    lime_hi = np.where(lime, cols, -1).max(1)
+    brown_lo = np.where(brown, cols, np.iinfo(np.int32).max).min(1)
+    at = codes[np.arange(len(ltp_col)), ltp_col]
+    return (at == 0) & ((lime.any(1) & (ltp_col > lime_hi)) | (brown.any(1) & (ltp_col < brown_lo)))
+
+
+def day_indices(n, limit):
+    """Indices of the last `limit` of n days (all if limit is 0 or larger than n)."""
+    return range(max(0, n - limit) if limit else 0, n)
+
+
 def summarise(inst, E, N, min_run=MIN_RUN):
     rows = int(inst.curr_time_idx)
     codes = _combined_codes(inst.highLow['buy'][:rows], inst.lowHigh['buy'][:rows],
@@ -151,7 +167,7 @@ def summarise(inst, E, N, min_run=MIN_RUN):
         **{f'share_{c}': share(c) for c in (LIME, BROWN, 8, 2, 0)},
         **{f'ltp_code_{c}': (at_ltp == c).mean() * 100 for c in range(17)},
         # LTP in the top/bottom 0 strip: above every lime bin or below every brown bin.
-        'pct_ltp_edge': ((at_ltp == 0) & ((ltp_col > lime_lo) | (ltp_col < np.where(brown_hi < 0, 0, brown_hi)))).mean() * 100,
+        'pct_ltp_edge': edge_strip(codes, ltp_col).mean() * 100,
     }
 
 
@@ -447,7 +463,7 @@ def plot_gap(df, out):
         top.scatter(x, y, s=14, alpha=.6, color='#1f4e9c', lw=0)
         top.set_yscale('symlog', linthresh=1)
         top.set_title(f'{W}-week lookback  (n={len(d)} days)', fontsize=10)
-        b = pd.cut(x, edges)
+        b = pd.cut(x, edges, include_lowest=True)
         g = d.assign(bin=b).groupby('bin', observed=True)
         mid = [iv.mid for iv in g.size().index]
         pct = g.brown_to_lime.apply(lambda s: (s > 0).mean() * 100)
@@ -483,7 +499,7 @@ def pair_table(bv):
         p = back / n if n else np.nan
         rows.append({'A': A, 'B': B, 'state': state, 'kind': kind, 'n': n, 'days': g.date.nunique(),
                      'back_rate': p * 100, 'ci': 1.96 * np.sqrt(p * (1 - p) / n) * 100 if n else np.nan})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=['A', 'B', 'state', 'kind', 'n', 'days', 'back_rate', 'ci'])
 
 
 def visit_summary(bv, by='shared'):
@@ -514,7 +530,7 @@ def main():
     dates = good_dates()
     for d in dates:          # build missing profiles once, serially, before workers read them
         profile(d)
-    idx = range(len(dates) - a.limit if a.limit else 0, len(dates))
+    idx = day_indices(len(dates), a.limit)
     with Pool(a.workers) as pool:
         results = list(pool.imap(run_day, [(i, dates, a.min_run) for i in idx]))
     out = f'{OUT_DIR}/hold{a.min_run}'
@@ -531,9 +547,10 @@ def main():
     if len(bv):
         pt = pair_table(bv)
         pt.to_csv(f'{out}/pair_zones.csv', index=False)
-        cell = pt.assign(txt=[f"{r:.0f}±{c:.0f} (n={n})" if n else '-' for r, c, n in zip(pt.back_rate, pt.ci, pt.n)])
-        print('\n-- symmetric back rate at A\'s band by B\'s zone (real | fake) --')
-        print(cell.pivot_table(index=['A', 'B'], columns=['state', 'kind'], values='txt', aggfunc='first').to_string())
+        if not pt.empty:
+            cell = pt.assign(txt=[f"{r:.0f}±{c:.0f} (n={n})" if n else '-' for r, c, n in zip(pt.back_rate, pt.ci, pt.n)])
+            print('\n-- symmetric back rate at A\'s band by B\'s zone (real | fake) --')
+            print(cell.pivot_table(index=['A', 'B'], columns=['state', 'kind'], values='txt', aggfunc='first').to_string())
         for by in ('shared', 'edge_near'):
             print(f'\n-- solo/shared by {by} --')
             print(visit_summary(bv, by).to_string(index=False))

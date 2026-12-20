@@ -173,3 +173,24 @@ def test_pair_table_drops_lookbacks_not_computed_that_day():
                             z_1='lime', z_2='lime', z_3='none', z_4='none', outcome_sym='back')])
     t = pair_table(bv)
     assert set(t.B) == {2}            # B=3/4 weren't computed: no 'other' cell for them
+
+
+def test_edge_strip_ignores_holes_inside_a_band():
+    from backtest.regime_layout import edge_strip
+    codes = np.full((3, 200), 10, dtype=np.uint8)        # brown 0..99
+    codes[:, 100:141] = 5                                # lime 100..140
+    codes[:, 110:116] = 0                                # a hole inside lime
+    codes[:, 141:] = 0                                   # top red strip
+    at = codes[np.arange(3), [112, 150, 50]]
+    assert edge_strip(codes, np.array([112, 150, 50])).tolist() == [False, True, False]
+
+
+def test_day_indices_and_empty_pair_table():
+    import pandas as pd
+    from backtest.regime_layout import day_indices, pair_table
+    assert list(day_indices(40, 50)) == list(range(40)) and list(day_indices(40, 5)) == list(range(35, 40))
+    assert list(day_indices(40, 0)) == list(range(40))
+    bv = pd.DataFrame([dict(date='d', weeks=1, side='above', near_real=False, kind='real',
+                            z_1='lime', z_2='none', z_3='none', z_4='none', outcome_sym='back')])
+    t = pair_table(bv)
+    assert t.empty and {'A', 'B', 'state', 'kind', 'n', 'back_rate', 'ci'} <= set(t.columns)
