@@ -100,3 +100,42 @@ def test_rule_reproduces_the_backtest_trades():
     w = want[want.date.isin(days)]
     exp = [(r.date, r.entry_row, r.exit_row, r.side, round(r.gross, 2)) for r in w.itertuples()]
     assert got == exp
+
+
+def test_live_setup_merges_wednesdays_and_maps_feeds():
+    from live.align_signals import with_wednesdays, feeds_by_week
+    from live.multiday import range_label
+    today = dt.date(2026, 12, 15)
+    starts = with_wednesdays([dt.date(2026, 11, 29), dt.date(2026, 12, 9)], today)
+    assert starts == [dt.date(2026, 12, 9), dt.date(2026, 12, 2), dt.date(2026, 11, 29),
+                      dt.date(2026, 11, 25), dt.date(2026, 11, 18)]        # deduped, newest first
+    feeds = {range_label(s, today): f'feed{s}' for s in starts}
+    assert feeds_by_week(feeds, today) == {1: 'feed2026-12-09', 2: 'feed2026-12-02',
+                                           3: 'feed2026-11-25', 4: 'feed2026-11-18'}
+
+
+def test_align_live_steps_once_all_feeds_have_the_tick():
+    from types import SimpleNamespace
+    from live.align_signals import AlignLive
+    from StockAnalyser import Delta_analysis
+    from tests.test_multiday import _tick
+    today = '2026-12-15'
+    insts = {}
+    for W in (1, 2, 3, 4):
+        i = Delta_analysis()
+        i.day_starts[today] = 0
+        insts[W] = i
+    feeds = {W: SimpleNamespace(instance=i) for W, i in insts.items()}
+    published = []
+    live = AlignLive(feeds, today, publish=published.append)
+    ticks = [_tick(100 * (n + 1), 500.0 + (n % 5), bool(n % 2)) for n in range(40)]
+    for t in ticks:
+        for i in insts.values():
+            i.parse(t)
+        live.parse(t)
+    assert live.rule.status().startswith('align score')
+    assert published == live.events                  # every event goes out
+    insts[1].parse(ticks[0])                          # feeds out of step: no step taken
+    before = live.rule.score
+    live.parse(ticks[0])
+    assert live.rule.score == before

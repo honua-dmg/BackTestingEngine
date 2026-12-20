@@ -10,6 +10,8 @@ from live.delta_consumer import start_consumer
 from live.delta_graph import delta_graph
 from live.multiday import read_starts, start_multiday
 from live.signal_dashboard import start_dashboard
+from live.align_signals import AlignLive, feeds_by_week, with_wednesdays
+import datetime as dt
 
 LOCK = 'live:lock'
 
@@ -49,15 +51,22 @@ def run():
     instance = Delta_analysis()
     # Lookback instances: today on top of folded history, one per start date in
     # lookback_starts.txt (repo root), or 1..4 weeks when it's missing/empty.
-    starts = read_starts()
-    logging.info(f"[MAIN] lookback starts: {[str(s) for s in starts] or 'default 5/10/15/20 days'}")
-    multiday, seed_thread = start_multiday(starts)
+    # The alignment signals need the four Wednesday windows; they're added to the
+    # file's windows (same start dates collapse into one window).
+    today = dt.date.today()
+    starts = with_wednesdays(read_starts(), today)
+    logging.info(f"[MAIN] lookback starts: {[str(s) for s in starts]}")
+    multiday, seed_thread = start_multiday(starts, today)
+    align = AlignLive(feeds_by_week(multiday, today), today.isoformat(),
+                      publish=lambda e: r.xadd(f"{stock}:align", {k: str(v) for k, v in e.items()},
+                                               maxlen=10000, approximate=True))
     producer_thread = start_producer(stock)
-    consumer_thread = start_consumer(stock, instance, extras=list(multiday.values()))
+    # align last: it reads the rows the lookback feeds just parsed
+    consumer_thread = start_consumer(stock, instance, extras=list(multiday.values()) + [align])
     dashboard_thread = start_dashboard(stock)
 
     try:
-        delta_graph(instance, multiday=multiday)  # blocks on Qt event loop
+        delta_graph(instance, multiday=multiday, align=align)  # blocks on Qt event loop
     except KeyboardInterrupt:
         logging.info("[MAIN] interrupted")
     finally:

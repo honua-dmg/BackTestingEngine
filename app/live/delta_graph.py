@@ -90,7 +90,7 @@ BASE_LUT = np.array([
     [230, 159,   0, 170],   # 2  Orange
     [ 86, 180, 233, 170],   # 3  Sky Blue
     [  0, 158, 115, 170],   # 4  Bluish Green
-    [200, 255, 100, 170],   # 5  Purple
+    [200, 255, 100, 170],   # 5  lime
     [240, 228,  66, 170],   # 6  Yellow
     [  0,   0, 128, 170],   # 7  Navy
     [255, 105, 180, 170],   # 8  Pink
@@ -181,6 +181,21 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
     vol_sell = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
                              brush=pg.mkBrush(200, 0, 0, 200))
 
+    # Alignment signals (live/align_signals.py): entries, exits, open-trade lines, status.
+    mk = lambda sym, color: pg.ScatterPlotItem(symbol=sym, size=16, brush=pg.mkBrush(color),
+                                               pen=pg.mkPen('k', width=1))
+    align_items = {'align_long': mk('t1', (0, 170, 0)), 'align_short': mk('t', (220, 0, 0)),
+                   'align_exit': mk('x', (0, 0, 0))}
+    for item in align_items.values():
+        item.setZValue(10)
+        p_combined.addItem(item)
+    for key, color in (('align_target', (255, 127, 14)), ('align_stop', (220, 0, 0))):
+        align_items[key] = pg.InfiniteLine(angle=0, movable=False,
+                                           pen=pg.mkPen(color=color, width=2, style=QtCore.Qt.PenStyle.DotLine))
+        align_items[key].setVisible(False)
+        p_combined.addItem(align_items[key])
+    align_items['align_label'] = win_combined.addLabel('', row=2, col=0, justify='left')
+
     comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = [], [], [], [], []
     if not combined_only:
         comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = _build_detail_windows(win_components)
@@ -203,6 +218,8 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
         "vol_buy": vol_buy,
         "vol_sell": vol_sell,
         "caches": {},  # id(instance) -> _RowCache
+        "align": None,  # set by the caller: object with .events and .rule (live.align_signals)
+        **align_items,
     }
 
     if sync_ranges:
@@ -370,8 +387,33 @@ def render(instance, w):
         for i in range(len(COMPONENT_SPECS)):
             _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used)
 
+    if w.get("align") is not None:
+        _draw_align(w, instance, w["align"])
 
-def delta_graph(instance, multiday=None):
+
+def _draw_align(w, instance, align):
+    """Entry/exit markers at their rows in this instance (a day's rows start at
+    instance.day_starts[date]; 0 for a today-only instance), target/stop lines
+    while a trade is open, and the rule's status line."""
+    starts = getattr(instance, 'day_starts', {}) or {}
+    pts = {'align_long': ([], []), 'align_short': ([], []), 'align_exit': ([], [])}
+    for e in list(align.events):
+        if starts and e.get('date') not in starts:
+            continue                      # a day this instance doesn't show
+        key = 'align_exit' if e['type'] == 'exit' else f"align_{e['side']}"
+        pts[key][0].append(starts.get(e.get('date'), 0) + e['row'])
+        pts[key][1].append(e['price'])
+    for key, (xs, ys) in pts.items():
+        w[key].setData(x=xs, y=ys)
+    pos = align.rule.pos
+    for key in ('align_target', 'align_stop'):
+        w[key].setVisible(pos is not None)
+        if pos is not None:
+            w[key].setValue(pos['target' if key == 'align_target' else 'stop'])
+    w['align_label'].setText(align.rule.status())
+
+
+def delta_graph(instance, multiday=None, align=None):
     """
     Launch the live 4-window PyQtGraph visualization.
     Blocks on app.exec() — must be called from the main thread.
@@ -383,6 +425,7 @@ def delta_graph(instance, multiday=None):
         time.sleep(0.05)
 
     w = build_windows()
+    w["align"] = align
     timer = pg.QtCore.QTimer()
     timer.timeout.connect(lambda: render(instance, w))
     timer.start(50)
@@ -391,7 +434,7 @@ def delta_graph(instance, multiday=None):
         variants = {"Today only": lambda: instance}
         # A feed's instance is None until its history is folded in.
         variants.update({label: (lambda f=feed: f.instance) for label, feed in multiday.items()})
-        vw = variant_window(variants)
+        vw = variant_window(variants, align=align)
         vtimer = pg.QtCore.QTimer()
         vtimer.timeout.connect(vw["draw"])
         vtimer.start(MULTIDAY_REFRESH_MS)
@@ -419,7 +462,7 @@ def _sync_day_lines(w, day_starts):
         w["p_combined"].addItem(lines[date_str])
 
 
-def variant_window(variants, title="Lookback"):
+def variant_window(variants, title="Lookback", align=None):
     """
     One combined window plus a dropdown choosing which instance it draws, so
     only one variant pays the render cost at a time. variants: {label: callable
@@ -427,6 +470,7 @@ def variant_window(variants, title="Lookback"):
     second entry (the first lookback), since the daily scene already shows today.
     """
     w = build_windows(combined_only=True, title=title)
+    w["align"] = align
     combo = QtWidgets.QComboBox()
     combo.addItems(list(variants))
     combo.setCurrentIndex(min(1, len(variants) - 1))
@@ -459,16 +503,17 @@ def variant_window(variants, title="Lookback"):
     return w
 
 
-def show_static(instance, others=None):
+def show_static(instance, others=None, align=None):
     """
     Render an already-parsed instance once and block on the Qt loop.
     Same scene as the live graph; no polling. others: {label: instance} shown
     in one more combined window with a dropdown (the notebook's lookbacks).
     """
     w = build_windows(sync_ranges=True)
+    w["align"] = align
     render(instance, w)
     if others:
         variants = {"Today only": lambda: instance}
         variants.update({label: (lambda i=inst: i) for label, inst in others.items()})
-        w["others"] = variant_window(variants)
+        w["others"] = variant_window(variants, align=align)
     w["app"].exec()

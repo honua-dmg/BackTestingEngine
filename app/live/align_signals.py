@@ -22,6 +22,22 @@ def wednesday_starts(today, weeks=WEEKS):
     return [last - dt.timedelta(weeks=w - 1) for w in weeks]
 
 
+def with_wednesdays(starts, today):
+    """Lookback start dates plus the four Wednesday windows the rule needs, newest first."""
+    return sorted(set(starts) | set(wednesday_starts(today)), reverse=True)
+
+
+def feeds_by_week(feeds, today):
+    """{W: feed} for the Wednesday windows among {label: feed} (labels from range_label)."""
+    from live.multiday import range_label
+    out = {}
+    for W, s in zip(WEEKS, wednesday_starts(today)):
+        label = range_label(s, today)
+        if label in feeds:
+            out[W] = feeds[label]
+    return out
+
+
 def zone_edges(codes, base):
     """Per row: lime's bottom and brown's top in price (NaN where that colour is absent)."""
     cols = np.arange(codes.shape[1])
@@ -115,7 +131,7 @@ def _row_codes(inst, rows):
 
 def replay(insts, date):
     """Run the rule over `date`'s rows of the Wednesday lookback instances {W: inst}.
-    Returns (events, rule); event rows are rows of the day (0 = its first tick)."""
+    Returns .events and .rule (what delta_graph draws); event rows are rows of the day."""
     first = {W: i.day_starts.get(date, 0) for W, i in insts.items()}
     n = min(i.curr_time_idx - first[W] for W, i in insts.items())
     edges = {W: zone_edges(_row_codes(i, slice(first[W], first[W] + n)), i.base_ltp) for W, i in insts.items()}
@@ -126,7 +142,8 @@ def replay(insts, date):
         events += rule.step(t, ltp[t], ltp[t], {W: e[0][t] for W, e in edges.items()},
                             {W: e[1][t] for W, e in edges.items()})
     events += rule.finish(n - 1, ltp[n - 1]) if n else []
-    return [{**e, 'date': date} for e in events], rule
+    from types import SimpleNamespace
+    return SimpleNamespace(events=[{**e, 'date': date} for e in events], rule=rule)
 
 
 class AlignLive:

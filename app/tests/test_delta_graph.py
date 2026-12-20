@@ -55,3 +55,26 @@ def test_day_lines_follow_the_shown_instance():
     _sync_day_lines(w, {})  # switched to "Today only"
     assert w["day_lines"] == {}
     assert not [i for i in w["p_combined"].items if isinstance(i, pg.InfiniteLine)]
+
+
+def test_align_markers_lines_and_status():
+    from types import SimpleNamespace
+    import pyqtgraph as pg
+    from live.delta_graph import build_windows, _draw_align
+    from live.align_signals import AlignRule
+    pg.mkQApp()
+    w = build_windows(combined_only=True)
+    inst = SimpleNamespace(day_starts={'2026-12-15': 100})       # today's rows start at 100 here
+    rule = AlignRule()
+    rule.pos = {'side': 'short', 'entry': 200.0, 'target': 190.0, 'stop': 300.0, 'entry_row': 5}
+    events = [{'type': 'entry', 'row': 3, 'price': 150.0, 'side': 'long', 'date': '2026-12-15'},
+              {'type': 'exit', 'row': 4, 'price': 160.0, 'side': 'long', 'reason': 'target', 'date': '2026-12-15'},
+              {'type': 'entry', 'row': 5, 'price': 200.0, 'side': 'short', 'date': '2026-12-15'}]
+    _draw_align(w, inst, SimpleNamespace(events=events, rule=rule))
+    assert w['align_long'].getData()[0].tolist() == [103] and w['align_short'].getData()[0].tolist() == [105]
+    assert w['align_exit'].getData()[1].tolist() == [160.0]
+    assert w['align_target'].isVisible() and w['align_target'].value() == 190.0
+    assert w['align_stop'].value() == 300.0 and 'SHORT' in w['align_label'].text
+    rule.pos = None
+    _draw_align(w, inst, SimpleNamespace(events=events, rule=rule))
+    assert not w['align_target'].isVisible() and 'flat' in w['align_label'].text

@@ -20,18 +20,27 @@ def _format_event(fields: dict) -> str:
     )
 
 
+def _format_align(fields: dict) -> str:
+    if fields.get('type') == 'entry':
+        return (f"ALIGN ENTRY {fields.get('side', '?').upper()} row={fields.get('row')} @ {fields.get('price')} "
+                f"target {fields.get('target')} stop {fields.get('stop')} score {fields.get('score')} "
+                f"inverted {fields.get('inverted')}")
+    return (f"ALIGN EXIT  {fields.get('side', '?').upper()} row={fields.get('row')} @ {fields.get('price')} "
+            f"{fields.get('reason')} pnl {fields.get('pnl')}")
+
+
 def _dashboard_loop(stock: str) -> None:
-    stream = f"{stock}:signals"
-    logging.info(f"[DASHBOARD] watching {stream}")
-    last_id = "$"  # only new messages from now on
+    streams = {f"{stock}:signals": "$", f"{stock}:align": "$"}   # only new messages from now on
+    logging.info(f"[DASHBOARD] watching {list(streams)}")
     while r.get('end') != 'true':
-        resp = r.xread({stream: last_id}, block=2000, count=10)
+        resp = r.xread(streams, block=2000, count=10)
         if not resp:
             continue
-        for _, messages in resp:
+        for stream, messages in resp:
+            stream = stream.decode() if isinstance(stream, bytes) else stream
             for msg_id, fields in messages:
-                last_id = msg_id
-                print(_format_event(fields))
+                streams[stream] = msg_id
+                print(_format_align(fields) if stream.endswith(':align') else _format_event(fields))
     logging.info("[DASHBOARD] stopped")
 
 
