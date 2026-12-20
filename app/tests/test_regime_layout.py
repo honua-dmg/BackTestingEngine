@@ -208,3 +208,15 @@ def test_exit_attempts_from_inside_the_band():
     # too short inside -> not counted; starts outside -> not counted
     assert exit_attempts(np.array([110., 120., 136., 136., 136., 136., 136., 136.]), bot, top, min_inside=3) == []
     assert exit_attempts(np.array([130., 125., 120., 136., 136., 136., 136., 136.]), bot, top, min_inside=1) == []
+
+
+def test_value_levels_poc_and_value_area():
+    from backtest.regime_layout import value_levels
+    hist = np.array([1, 1, 1, 10, 20, 10, 1, 1, 1, 0], dtype=float)     # prices 100..109
+    # no volume today: POC 104, value area (15th..85th volume percentile) 103..105
+    poc, val, vah = value_levels(hist.copy(), 100, np.array([104.0]), np.array([0.0]), every=1)
+    assert (poc[0], val[0], vah[0]) == (104, 103, 105)
+    # today's first tick trades 30 at 107: final aggregate includes it, POC moves there at row 0
+    final = hist.copy(); final[7] += 30
+    poc, val, vah = value_levels(final, 100, np.array([107.0, 104.0]), np.array([30.0, 0.0]), every=1)
+    assert poc.tolist() == [107, 107] and vah[0] == 107

@@ -349,6 +349,29 @@ def band_visits(E, ltp, bands, zones=None):
     return out
 
 
+def value_levels(final_total, base, ltp, today_vol, every=20, va=0.7):
+    """Textbook volume-profile levels per row: POC (busiest level) and the value area
+    as the central `va` of volume (15th..85th volume percentile, a fast stand-in for
+    growing outward from the POC). History = final aggregate minus today's ticks; each
+    `every` rows today's ticks so far are added back and levels recomputed.
+    ponytail: every=20 lags levels by up to 19 ticks; per-tick if that matters."""
+    rows = len(ltp)
+    idx = ltp.astype(int) - base
+    v = np.asarray(final_total, dtype=float).copy()
+    np.subtract.at(v, idx, today_vol)                       # history only
+    poc, val, vah = (np.full(rows, np.nan) for _ in range(3))
+    done = 0
+    for r in range(0, rows, every):
+        np.add.at(v, idx[done:r + 1], today_vol[done:r + 1])
+        done = r + 1
+        c = np.cumsum(v)
+        sl = slice(r, min(r + every, rows))
+        poc[sl] = base + int(np.argmax(v))
+        val[sl] = base + int(np.searchsorted(c, (1 - va) / 2 * c[-1]))
+        vah[sl] = base + int(np.searchsorted(c, (1 + va) / 2 * c[-1]))
+    return poc, val, vah
+
+
 def exit_attempts(ltp, bot, top, min_inside=1, turn=TURN):
     """Price that sat strictly inside the band for >= min_inside ticks in a row and then
     touches an edge: up into lime (top) or down into brown (bot). Outcome against the
@@ -435,7 +458,7 @@ def nested_events(E, zones, near=10, min_run=MIN_RUN):
 
 def run_day(args):
     i, dates, min_run = args
-    E, ticks, out, zones, bands, ltp = dates[i], day_records(dates[i]), [], {}, {}, None
+    E, ticks, out, zones, bands, ltp, std = dates[i], day_records(dates[i]), [], {}, {}, None, {}
     for W in WEEKS:
         start = week_start(E, W) if W else E
         if start < dates[0]:
@@ -455,11 +478,18 @@ def run_day(args):
             zones[W] = row_zones(inst)
             if W:
                 bands[W] = band_edges(inst)
+                rows_ = inst.curr_time_idx
+                std[W] = value_levels(inst.aggdf_buy + inst.aggdf_sell, inst.base_ltp, inst.ltpdf[:rows_, 0],
+                                      inst.ltpdf[:rows_, 1] + inst.ltpdf[:rows_, 2])
                 ltp = inst.ltpdf[:inst.curr_time_idx, 0].copy()
     print(f"[regime_layout] {E} done", flush=True)
     visits = band_visits(E, ltp, bands, {W: zones[W][0] for W in bands}) if ltp is not None else []
     exits = band_exits(E, ltp, bands) if ltp is not None else []
-    return out, nested_events(E, zones, min_run=min_run), visits, exits
+    zw = {W: zones[W][0] for W in bands}
+    stdv = [] if ltp is None else (
+        [{'level': 'va', **v} for v in band_visits(E, ltp, {W: (l[1], l[2]) for W, l in std.items()}, zw)] +
+        [{'level': 'poc', **v} for v in band_visits(E, ltp, {W: (l[0], l[0]) for W, l in std.items()}, zw)])
+    return out, nested_events(E, zones, min_run=min_run), visits, exits, stdv
 
 
 def good_dates():
@@ -582,11 +612,12 @@ def main():
         results = list(pool.imap(run_day, [(i, dates, a.min_run) for i in idx]))
     out = f'{OUT_DIR}/hold{a.min_run}'
     os.makedirs(out, exist_ok=True)
-    df = pd.DataFrame([r for rows, _, _, _ in results for r in rows])
-    bv = pd.DataFrame([v for _, _, vs, _ in results for v in vs])
+    df = pd.DataFrame([r for rows, _, _, _, _ in results for r in rows])
+    bv = pd.DataFrame([v for _, _, vs, _, _ in results for v in vs])
     bv.to_csv(f'{out}/band_visits.csv', index=False)
-    pd.DataFrame([e for _, _, _, ex in results for e in ex]).to_csv(f'{out}/band_exits.csv', index=False)
-    pd.DataFrame([e for _, ev, _, _ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
+    pd.DataFrame([e for _, _, _, ex, _ in results for e in ex]).to_csv(f'{out}/band_exits.csv', index=False)
+    pd.DataFrame([v for *_, sv in results for v in sv]).to_csv(f'{out}/std_visits.csv', index=False)
+    pd.DataFrame([e for _, ev, _, _, _ in results for e in ev]).to_csv(f'{out}/nested_events.csv', index=False)
     df.to_csv(f'{out}/regime_layout.csv', index=False)
     plot(df, out)
     plot_gap(df, out)
