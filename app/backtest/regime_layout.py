@@ -474,17 +474,7 @@ def label_zone(zone, top, bot):
     return 'top' if top else 'bottom' if bot else ZONE_NAME[int(zone)]
 
 
-def row_times(ticks):
-    """Timestamp of each row: one row per tick the cleaner turns into a trade."""
-    c, out = Algo1(), []
-    for m in ticks:
-        try:
-            f = c.transform(m)
-        except (TypeError, AttributeError, KeyError):
-            continue
-        if f is not None:
-            out.append(str(m['timestamp']))
-    return out
+from live.align_signals import row_times  # noqa: E402  (one definition, shared with live)
 
 
 def edge_entries(mask, level, min_out=30):

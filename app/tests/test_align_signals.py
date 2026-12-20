@@ -46,7 +46,7 @@ def test_short_entry_target_exit():
                          (109.0, 109.0, lime, brown)]        # exit at target
     ev = _step_all(AlignRule(), rows)
     assert [(e['type'], e['row']) for e in ev] == [('entry', 31), ('exit', 33)]
-    assert ev[0]['side'] == 'short' and ev[0]['target'] == 110.0 and ev[0]['stop'] == 214.0
+    assert ev[0]['side'] == 'short' and ev[0]['target'] == 110.0 and ev[0]['stop'] == 164.0   # 50-point default stop
     assert ev[1]['reason'] == 'target' and ev[1]['pnl'] == 114.0 - 109.0
 
 
@@ -62,7 +62,7 @@ def test_no_signal_inside_quiet_window_and_skip_past_target():
 def test_stop_time_cap_and_inverted_flag():
     lime = {W: 110.0 for W in (1, 2, 3, 4)}
     brown = {W: 80.0 for W in (1, 2, 3, 4)}
-    rule = AlignRule(max_hold=5, cap=1)
+    rule = AlignRule(max_hold=5, max_minutes=None, cap=1)
     rows = _quiet(30) + [(115.0, 115.0, lime, brown)] + [(116.0, 116.0, lime, brown)] * 8
     rows += _quiet(40) + [(115.0, 115.0, lime, brown)] * 3      # 2nd signal: blocked by cap
     ev = _step_all(rule, rows)
@@ -88,7 +88,7 @@ def test_rule_reproduces_the_backtest_trades():
         tp = tapes[d]
         _, b, k = day_book(d)
         mid = (b + k) / 2
-        rule = AlignRule()
+        rule = AlignRule(stop=100.0, max_hold=3000, max_minutes=None)   # the settings backtested
         ws = [W for W in (1, 2, 3, 4) if f'w{W}_lime_lo' in tp]
         for t in range(len(tp['ltp'])):
             for e in rule.step(t, tp['ltp'][t], mid[t], {W: tp[f'w{W}_lime_lo'][t] for W in ws},
@@ -163,3 +163,30 @@ def test_finish_drops_a_trade_entered_on_the_last_row():
     for t, (l, p, a, b) in enumerate(rows):
         ev += rule.step(t, l, p, a, b)
     assert rule.finish(len(rows) - 1, 114.0) == [] and rule.pos is None    # backtest: 'skip'
+
+
+def test_defaults_are_50_point_stop_and_30_minute_limit():
+    rule = AlignRule()
+    assert rule.stop == 50.0 and rule.max_minutes == 30 and rule.max_hold is None
+
+
+def test_time_limit_in_minutes_uses_the_row_clock():
+    lime = {W: 110.0 for W in (1, 2, 3, 4)}
+    brown = {W: 80.0 for W in (1, 2, 3, 4)}
+    rule = AlignRule(max_minutes=30)
+    ev = []
+    for t, (l, p, a, b) in enumerate(_quiet(30) + [(115.0, 115.0, lime, brown)] * 6):
+        now = 9 * 3600 + 15 * 60 + t * 600            # 10 minutes per row
+        ev += rule.step(t, l, p, a, b, now=now)
+    # signal row 30, entry row 31; 30 minutes later is row 34
+    assert [(e['type'], e['row'], e.get('reason')) for e in ev] == [('entry', 31, None), ('exit', 34, 'time')]
+    assert ev[0]['stop'] == 115.0 + 50.0
+
+
+def test_row_times_one_per_cleaned_trade_tick():
+    from live.align_signals import row_times
+    from tests.test_multiday import _tick
+    ticks = [_tick(100, 500.0, True), _tick(100, 500.5, True), _tick(250, 501.0, False)]   # 2nd: no new volume
+    for t, ts in zip(ticks, ('09:15:01', '09:15:02', '09:15:05')):
+        t['timestamp'] = ts
+    assert row_times(ticks) == ['09:15:01', '09:15:05']

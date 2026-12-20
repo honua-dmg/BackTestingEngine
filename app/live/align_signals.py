@@ -52,8 +52,11 @@ class AlignRule:
     Events are dicts: type 'entry' (row, price, side, target, stop, score, inverted)
     or 'exit' (row, price, side, reason, pnl, entry_row)."""
 
-    def __init__(self, k=4, quiet=30, target_w=3, stop=100.0, max_hold=3000, cap=3):
-        self.k, self.quiet, self.target_w, self.stop, self.max_hold, self.cap = k, quiet, target_w, stop, max_hold, cap
+    def __init__(self, k=4, quiet=30, target_w=3, stop=50.0, max_hold=None, max_minutes=30, cap=3):
+        """Time limit: max_minutes by the row clock (step's `now`, seconds), and/or
+        max_hold rows. Backtested original: stop=100, max_hold=3000, max_minutes=None."""
+        self.k, self.quiet, self.target_w, self.stop, self.cap = k, quiet, target_w, stop, cap
+        self.max_hold, self.max_minutes = max_hold, max_minutes
         self.last_hit = {'short': None, 'long': None}
         self.pending = None          # signal waiting for the next row's fill
         self.pos = None              # open trade
@@ -68,8 +71,9 @@ class AlignRule:
             s += int(not np.isnan(lo) and ltp >= lo) - int(not np.isnan(hi) and ltp <= hi)
         return s
 
-    def step(self, row, ltp, px, lime, brown):
-        """row: row index within the day; ltp: price the zones are read at; px: fill price."""
+    def step(self, row, ltp, px, lime, brown, now=None):
+        """row: row index within the day; ltp: price the zones are read at; px: fill
+        price; now: the row's time in seconds since midnight (for max_minutes)."""
         out = []
         self.score = self._score(ltp, lime, brown)
         self.inverted = [W for W in lime if not np.isnan(lime[W]) and not np.isnan(brown.get(W, np.nan))
@@ -79,15 +83,20 @@ class AlignRule:
             p, self.pending = self.pending, None
             long = p['side'] == 'long'
             if (px < p['target']) if long else (px > p['target']):
-                self.pos = {**p, 'entry_row': row, 'entry': px, 'stop': px - self.stop if long else px + self.stop}
+                self.pos = {**p, 'entry_row': row, 'entry': px, 'entry_time': now,
+                            'stop': px - self.stop if long else px + self.stop}
                 self.trades += 1
                 out.append({'type': 'entry', 'row': row, 'price': px, 'side': p['side'], 'target': p['target'],
                             'stop': self.pos['stop'], 'score': p['score'], 'inverted': p['inverted']})
         elif self.pos is not None:
             long = self.pos['side'] == 'long'
+            t0 = self.pos.get('entry_time')
+            timed_out = ((self.max_hold is not None and row - self.pos['entry_row'] >= self.max_hold) or
+                         (self.max_minutes is not None and now is not None and t0 is not None
+                          and now - t0 >= self.max_minutes * 60))
             reason = ('target' if (px >= self.pos['target'] if long else px <= self.pos['target']) else
                       'stop' if (px <= self.pos['stop'] if long else px >= self.pos['stop']) else
-                      'time' if row - self.pos['entry_row'] >= self.max_hold else None)
+                      'time' if timed_out else None)
             if reason:
                 out.append(self._exit(row, px, reason))
                 exited = True
@@ -128,6 +137,29 @@ class AlignRule:
         return f"align score {self.score:+d} | {pos} | trades today {self.trades}/{self.cap} | inverted: {inv}"
 
 
+def seconds(hhmmss):
+    """'HH:MM:SS' -> seconds since midnight (None if missing)."""
+    if not hhmmss:
+        return None
+    h, m, s = (int(float(x)) for x in str(hhmmss).split(':')[:3])
+    return h * 3600 + m * 60 + s
+
+
+def row_times(ticks):
+    """Timestamp of each row: one row per tick the cleaner turns into a trade
+    (the same rows Delta_analysis makes)."""
+    from cleanData import Algo1
+    c, out = Algo1(), []
+    for m in ticks:
+        try:
+            f = c.transform(m)
+        except (TypeError, AttributeError, KeyError):
+            continue
+        if f is not None:
+            out.append(str(m['timestamp']))
+    return out
+
+
 def _edges_for(inst, rows):
     """(lime bottom, brown top) per row for a slice of an instance's rows."""
     return zone_edges(_row_codes(inst, rows), inst.base_ltp)
@@ -139,8 +171,9 @@ def _row_codes(inst, rows):
                            inst.highLow['sell'][rows], inst.lowHigh['sell'][rows])
 
 
-def replay(insts, date):
+def replay(insts, date, times=None):
     """Run the rule over `date`'s rows of the Wednesday lookback instances {W: inst}.
+    times: 'HH:MM:SS' per row of the day (row_times of its ticks) for the minute limit.
     Returns .events and .rule (what delta_graph draws); event rows are rows of the day."""
     first = {W: i.day_starts[date] for W, i in insts.items()}
     n = min(i.curr_time_idx - first[W] for W, i in insts.items())
@@ -150,7 +183,8 @@ def replay(insts, date):
     rule, events = AlignRule(), []
     for t in range(n):
         events += rule.step(t, ltp[t], ltp[t], {W: e[0][t] for W, e in edges.items()},
-                            {W: e[1][t] for W, e in edges.items()})
+                            {W: e[1][t] for W, e in edges.items()},
+                            now=seconds(times[t]) if times is not None and t < len(times) else None)
     if n:
         dangling = rule.pos is not None and rule.pos['entry_row'] == n - 1
         events += rule.finish(n - 1, ltp[n - 1])
@@ -172,7 +206,10 @@ class AlignLive:
         self.feeds, self.today, self.publish = feeds, today, publish   # feeds: {W: MultiDayFeed}
         self.rule, self.events, self.next_row = AlignRule(), [], 0
 
-    def parse(self, _tick):
+    def parse(self, tick):
+        # The arriving tick's time stamps the newest row; rows caught up at startup
+        # get it too (a trade opened back then is simply timed out sooner).
+        now = seconds(tick.get('timestamp')) if isinstance(tick, dict) else None
         insts = {W: f.instance for W, f in self.feeds.items()}
         if len(insts) < len(WEEKS) or any(i is None or self.today not in i.day_starts for i in insts.values()):
             return                                     # a window missing or history still loading
@@ -187,7 +224,7 @@ class AlignLive:
         for k in range(n - a):
             t = a + k
             for e in self.rule.step(t, float(ltp[k]), float(ltp[k]), {W: e[0][k] for W, e in edges.items()},
-                                    {W: e[1][k] for W, e in edges.items()}):
+                                    {W: e[1][k] for W, e in edges.items()}, now=now):
                 self._emit({**e, 'date': self.today, 'live': t == n - 1})
         self.next_row = n
 
