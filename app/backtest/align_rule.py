@@ -89,7 +89,7 @@ def run(events, books, params, cost):
             for e in evs:
                 if e['tick'] <= busy:
                     continue
-                r = trade_to(bid, ask, e['tick'], e['side'] == 'long', e[f"tgt_{p['target']}"],
+                r = trade_to(bid, ask, e['tick'], e['side'] == 'long', e.get(f"tgt_{p['target']}", np.nan),
                              p['stop'], p['max_hold'])
                 if r['reason'] != 'skip':
                     busy = r['exit_row']
