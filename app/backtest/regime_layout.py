@@ -412,7 +412,7 @@ def confluence_visits(E, ltp, lines):
                 c = len(near)
                 if t not in best or c > best[t]['conf']:
                     best[t] = {'date': E, 'kind': kind, 'tick': t, 'side': v['side'], 'line': f'{W}:{name}',
-                               'conf': c, 'outcome_sym': v['outcome_sym'],
+                               'conf': c, 'outcome_sym': v['outcome_sym'], 'level': float(arr[t]),
                                'combo': '+'.join(sorted([LINE_KIND[name]] + [LINE_KIND[x] for x in near.values()])),
                                'near_real': bool(d) and near_real(t, ltp[t], real)}
         out += best.values()
