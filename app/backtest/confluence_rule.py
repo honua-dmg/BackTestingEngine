@@ -149,6 +149,8 @@ def main():
     ap.add_argument('--workers', type=int, default=9)
     ap.add_argument('--hold', type=int, default=120, help='which hold{N} experiment folder to read')
     ap.add_argument('--family', choices=list(FAMILIES), default='fade')
+    ap.add_argument('--cost', type=float, default=COST, help='points per round trip (index-point equivalent)')
+    ap.add_argument('--mid', action='store_true', help='fill at the futures mid: for options, whose own spread is in --cost')
     a = ap.parse_args()
     src, fam = f'{OUT_DIR}/hold{a.hold}', FAMILIES[a.family]
     ev = pd.read_csv(f'{src}/{fam["file"]}')
@@ -156,20 +158,23 @@ def main():
     fake = ev[(ev.kind != 'real') & ~ev.near_real] if 'kind' in ev else None
     with Pool(a.workers) as pool:
         books = {d: (b, k) for d, b, k in pool.map(day_book, sorted(ev.date.unique()))}
+    if a.mid:
+        books = {d: ((b + k) / 2, (b + k) / 2) for d, (b, k) in books.items()}
+    tag = f'{a.family}_c{a.cost:g}' + ('_mid' if a.mid else '')
     keys = list(fam['grid'])
     params = [dict(zip(keys, v)) for v in itertools.product(*fam['grid'].values())]
-    train = run_grid(real[real.date < SPLIT], books, params)
+    train = run_grid(real[real.date < SPLIT], books, params, a.cost)
     train = train[train.trades >= 100].sort_values('lo', ascending=False)
-    train.to_csv(f'{src}/rule_{a.family}_train.csv', index=False)
-    print(f'[{a.family}] TRAIN (2026-03..09): {len(params)} rules; gross > 0 on {(train.gross > 0).sum()} of {len(train)} '
+    train.to_csv(f'{src}/rule_{tag}_train.csv', index=False)
+    print(f'[{tag}] TRAIN (2026-03..09): {len(params)} rules; gross > 0 on {(train.gross > 0).sum()} of {len(train)} '
           f'with >= 100 trades; net > 0 on {(train.net > 0).sum()}. Top 10 by lower bound of net points/trade:')
     print(train.head(10).round(1).to_string(index=False))
     pick = [dict(zip(keys, r)) for r in train.head(3)[keys].itertuples(index=False)]
-    print(f'\n[{a.family}] TEST (2026-10..12), top 3 train rules, judged once:')
-    out = run_grid(real[real.date >= SPLIT], books, pick).assign(levels='real')
+    print(f'\n[{tag}] TEST (2026-10..12), top 3 train rules, judged once:')
+    out = run_grid(real[real.date >= SPLIT], books, pick, a.cost).assign(levels='real')
     if fake is not None:
-        out = pd.concat([out, run_grid(fake[fake.date >= SPLIT], books, pick).assign(levels='fake')])
-    out.to_csv(f'{src}/rule_{a.family}_test.csv', index=False)
+        out = pd.concat([out, run_grid(fake[fake.date >= SPLIT], books, pick, a.cost).assign(levels='fake')])
+    out.to_csv(f'{src}/rule_{tag}_test.csv', index=False)
     print(out.round(1).to_string(index=False))
 
 
