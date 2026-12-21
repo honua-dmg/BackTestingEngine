@@ -346,6 +346,86 @@ class _RowCache:
         self.rows = rows_used
 
 
+# ltpdf columns holding each side's per-tick volume (1 buy, 2 sell).
+_SIDE_COLS = {'buy': (1,), 'sell': (2,), 'total': (1, 2)}
+_VOLUME_CHUNK = 512   # rows rebuilt per numpy pass: bounds the (rows x prices) scratch
+
+
+def _scale_rows(vol):
+    """Per row: sqrt(volume / that row's max) as 0..255 uint8; an all-zero row stays 0."""
+    peak = vol.max(axis=1, keepdims=True)
+    frac = np.divide(vol, peak, out=np.zeros(vol.shape), where=peak > 0)
+    return (np.sqrt(frac) * 255).astype(np.uint8)
+
+
+class _VolumeCache:
+    """
+    Per-row volume profile of one side ('total', 'buy' or 'sell') for one
+    instance, as a scaled uint8 image, plus each row's lime bottom / brown top.
+
+    The instance keeps only its current aggdf, so the first update rebuilds the
+    history: aggdf minus every parsed tick is the volume before row 0 (a
+    lookback's folded days), and row r adds ticks 0..r. Later updates add only
+    the new rows. Prices are absolute (lo/hi), so widening pads with zeros.
+    """
+
+    def __init__(self, side):
+        self.side, self.keep = side, _SIDE_COLS[side]
+        self.rows = 0
+        self.lo = self.hi = None
+        self.img = None                    # (capacity, width) uint8
+        self.running = None                # (width,) volume after the last cached row
+        self.lime_lo, self.brown_hi = np.zeros(0), np.zeros(0)
+
+    def _realloc(self, lo, hi, capacity):
+        img, run = np.zeros((capacity, hi - lo + 1), dtype=np.uint8), np.zeros(hi - lo + 1)
+        if self.img is not None:
+            off = self.lo - lo
+            img[:self.rows, off:off + self.img.shape[1]] = self.img[:self.rows]
+            run[off:off + self.running.size] = self.running
+        self.img, self.running, self.lo, self.hi = img, run, lo, hi
+
+    def _ticks(self, inst, a, b):
+        """Columns and this side's volume of ticks a..b-1, zero-volume ticks dropped
+        (their price may lie outside the active range)."""
+        vol = sum(inst.ltpdf[a:b, k] for k in self.keep)
+        rows = np.flatnonzero(vol)
+        return rows, inst.ltpdf[a:b, 0][rows].astype(int) - self.lo, vol[rows]
+
+    def update(self, inst, rows_used, min_idx, max_idx):
+        lo, hi = inst.base_ltp + min_idx, inst.base_ltp + max_idx
+        if self.img is None:
+            self._realloc(lo, hi, max(rows_used, inst.HEIGHT))
+            # ponytail: live, the parse thread may be mid-tick while this reads aggdf, so the
+            # base can be off by one tick's volume; take it under a parse lock if that ever shows.
+            agg = sum((inst.aggdf_buy, inst.aggdf_sell)[k - 1] for k in self.keep)
+            self.running[:] = agg[min_idx:max_idx + 1]
+            _, cols, vol = self._ticks(inst, 0, rows_used)
+            np.subtract.at(self.running, cols, vol)
+        elif lo < self.lo or hi > self.hi or rows_used > self.img.shape[0]:
+            self._realloc(min(lo, self.lo), max(hi, self.hi),
+                          max(rows_used, inst.HEIGHT, self.img.shape[0]))
+        s = self.rows
+        if s >= rows_used:
+            return
+        for a in range(s, rows_used, _VOLUME_CHUNK):
+            b = min(a + _VOLUME_CHUNK, rows_used)
+            d = np.zeros((b - a, self.running.size))
+            rows, cols, vol = self._ticks(inst, a, b)
+            d[rows, cols] = vol                       # one tick per row
+            snap = self.running + np.cumsum(d, axis=0)
+            self.img[a:b] = _scale_rows(snap)
+            self.running = snap[-1].copy()
+
+        from live.align_signals import zone_edges  # align_signals imports this module lazily too
+        cols = slice(self.lo - inst.base_ltp, self.hi - inst.base_ltp + 1)
+        arrs = [getattr(inst, key)[side][s:rows_used, cols] for _, key, side, _ in COMPONENT_SPECS]
+        lime_lo, brown_hi = zone_edges(_combined_codes(*arrs), self.lo)
+        self.lime_lo = np.concatenate([self.lime_lo, lime_lo])
+        self.brown_hi = np.concatenate([self.brown_hi, brown_hi])
+        self.rows = rows_used
+
+
 def _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used):
     """Component heatmap and its boundary lines for one signal."""
     w["comp_imgs"][i].setImage(_fit_rows(c.comp[i][:rows_used]), autoLevels=False)

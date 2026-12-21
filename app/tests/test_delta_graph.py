@@ -85,3 +85,91 @@ def test_align_markers_lines_and_status():
     rule.pos = None
     _draw_align(w, inst, SimpleNamespace(events=events, rule=rule))
     assert not w['align_target'].isVisible() and 'flat' in w['align_label'].text
+
+
+def test_scale_rows():
+    import warnings
+    import numpy as np
+    from live.delta_graph import _scale_rows
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = _scale_rows(np.array([[0., 1., 4.], [0., 0., 0.]]))
+    assert out.dtype == np.uint8
+    assert out.tolist() == [[0, 127, 255], [0, 0, 0]]
+
+
+def _volume_ticks(seed=3):
+    # random walk that breaks out up, then far down: price range widens both ways
+    import numpy as np
+    from tests.test_multiday import _tick
+    rng = np.random.default_rng(seed)
+    ltps = 500 + np.concatenate([np.cumsum(rng.normal(0.5, 2, 120)), np.cumsum(rng.normal(-1.5, 2, 120)) + 60])
+    vols = np.cumsum(rng.integers(1, 50, ltps.size))
+    return [_tick(int(v), float(p), bool(rng.integers(2))) for v, p in zip(vols, ltps)]
+
+
+def _folded_instance(monkeypatch):
+    import StockAnalyser
+    from StockAnalyser import Delta_analysis
+    monkeypatch.setattr(StockAnalyser, "INITIAL_HEIGHT", 40)  # force row growth
+    inst = Delta_analysis()
+    inst.add_aggdf([490, 495, 500], [10, 0, 30], [0, 20, 5])  # folded history, like a lookback
+    return inst
+
+
+def _expected_volume(inst, n, lo, hi, side):
+    """Rows 0..n-1 of the side's volume over price columns lo..hi, built directly:
+    history (aggdf minus every parsed tick) plus a cumulative sum of the ticks."""
+    import numpy as np
+    cols = hi - lo + 1
+    keep = {'buy': (1,), 'sell': (2,), 'total': (1, 2)}[side]
+    agg = sum({1: inst.aggdf_buy, 2: inst.aggdf_sell}[k] for k in keep)[lo:hi + 1].astype(float)
+    m = inst.curr_time_idx
+    ticks = np.zeros((m, cols))
+    for i in range(m):
+        ticks[i, int(inst.ltpdf[i, 0]) - inst.base_ltp - lo] = sum(inst.ltpdf[i, k] for k in keep)
+    history = agg - ticks.sum(0)
+    return history + np.cumsum(ticks, axis=0)[:n]
+
+
+def test_volume_cache_matches_direct_profiles(monkeypatch):
+    import numpy as np
+    from live.align_signals import zone_edges
+    from live.delta_graph import (_VolumeCache, _scale_rows, _active_price_bounds,
+                                  _combined_codes, COMPONENT_SPECS)
+    ticks = _volume_ticks()
+    for side in ('total', 'buy', 'sell'):
+        inst, cache = _folded_instance(monkeypatch), _VolumeCache(side)
+        for start in range(0, len(ticks), 17):  # render every 17 ticks, like a timer
+            for t in ticks[start:start + 17]:
+                inst.parse(t)
+            n = inst.curr_time_idx
+            lo, hi = _active_price_bounds(inst.aggdf_buy, inst.aggdf_sell)
+            cache.update(inst, n, lo, hi)
+
+            vol = _expected_volume(inst, n, lo, hi, side)
+            assert (cache.lo, cache.hi) == (inst.base_ltp + lo, inst.base_ltp + hi)
+            assert np.array_equal(cache.img[:n], _scale_rows(vol))
+            assert np.allclose(cache.running, vol[-1])
+            arrs = [getattr(inst, key)[s][:n, lo:hi + 1] for _, key, s, _ in COMPONENT_SPECS]
+            exp_lime, exp_brown = zone_edges(_combined_codes(*arrs), inst.base_ltp + lo)
+            assert np.array_equal(cache.lime_lo, exp_lime, equal_nan=True)
+            assert np.array_equal(cache.brown_hi, exp_brown, equal_nan=True)
+        assert inst.HEIGHT > 40 and cache.hi - cache.lo > 40  # both growth paths ran
+        assert vol[0].sum() > 0  # row 0 already carries the folded history
+
+
+def test_volume_cache_fresh_equals_incremental(monkeypatch):
+    import numpy as np
+    from live.delta_graph import _VolumeCache, _active_price_bounds
+    inst, inc = _folded_instance(monkeypatch), _VolumeCache('buy')
+    ticks = _volume_ticks()
+    for start in range(0, len(ticks), 17):
+        for t in ticks[start:start + 17]:
+            inst.parse(t)
+        inc.update(inst, inst.curr_time_idx, *_active_price_bounds(inst.aggdf_buy, inst.aggdf_sell))
+    fresh, n = _VolumeCache('buy'), inst.curr_time_idx   # e.g. side switched late in the day
+    fresh.update(inst, n, *_active_price_bounds(inst.aggdf_buy, inst.aggdf_sell))
+    assert (fresh.lo, fresh.hi) == (inc.lo, inc.hi)
+    assert np.array_equal(fresh.img[:n], inc.img[:n]) and np.allclose(fresh.running, inc.running)
+    assert np.array_equal(fresh.lime_lo, inc.lime_lo, equal_nan=True)
