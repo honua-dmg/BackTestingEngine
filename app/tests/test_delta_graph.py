@@ -173,3 +173,41 @@ def test_volume_cache_fresh_equals_incremental(monkeypatch):
     assert (fresh.lo, fresh.hi) == (inc.lo, inc.hi)
     assert np.array_equal(fresh.img[:n], inc.img[:n]) and np.allclose(fresh.running, inc.running)
     assert np.array_equal(fresh.lime_lo, inc.lime_lo, equal_nan=True)
+
+
+def _parsed(ticks):
+    from StockAnalyser import Delta_analysis
+    inst = Delta_analysis()
+    for t in ticks:
+        inst.parse(t)
+    return inst
+
+
+def test_volume_window_loading_and_switch():
+    import numpy as np
+    import pyqtgraph as pg
+    from live.delta_graph import variant_window
+    pg.mkQApp()
+    inst = _parsed(_volume_ticks())
+    vw = variant_window({"Today only": lambda: inst, "Lookback A": lambda: None}, title="Volume", volume=True)
+    assert vw["combo"].currentText() == "Lookback A"          # still loading
+    assert "loading" in vw["p_combined"].titleLabel.text
+    vw["combo"].setCurrentText("Today only")
+    assert vw["img"].image is not None and "Volume (total)" in vw["p_combined"].titleLabel.text
+    before = vw["img"].image.copy()
+    vw["side_combo"].setCurrentText("Buy")
+    assert vw["side"] == "buy" and not np.array_equal(vw["img"].image, before)
+    assert len(vw["caches"]) == 1                              # only the side on screen is kept
+
+
+def test_volume_edge_lines_break_where_colour_missing():
+    import numpy as np
+    import pyqtgraph as pg
+    from live.delta_graph import variant_window
+    pg.mkQApp()
+    inst = _parsed(_volume_ticks()[:40])                      # first row: one price, no lime/brown
+    vw = variant_window({"Today only": lambda: inst}, title="Volume", volume=True)
+    for key in ("lime_line", "brown_line"):
+        assert vw[key].opts["connect"] == "finite"
+        _, ys = vw[key].getData()
+        assert np.isnan(ys).any() and not (ys == 0).any()

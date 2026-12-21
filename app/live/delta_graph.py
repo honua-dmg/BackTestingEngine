@@ -477,6 +477,58 @@ def render(instance, w):
         _draw_align(w, instance, w["align"])
 
 
+# Volume heatmap: one colour, opacity = the cell's scaled volume (_scale_rows).
+VOLUME_RGB = (20, 40, 140)
+VOLUME_LUT = np.zeros((256, 4), dtype=np.ubyte)
+VOLUME_LUT[:, :3] = VOLUME_RGB
+VOLUME_LUT[:, 3] = np.arange(256)
+
+
+def build_volume_window(title="Volume"):
+    """One plot: per-row volume image, the price line and the lime-bottom /
+    brown-top lines. Keys match what render_volume and _sync_day_lines use."""
+    app = pg.mkQApp("Delta Analysis")
+    win = pg.GraphicsLayoutWidget(title=title)
+    win.setBackground("white")
+    p = win.addPlot(row=0, col=0, title=title)
+    p.showGrid(x=True, y=True, alpha=0.15)
+    p.setLabel("left", "LTP")
+    p.setLabel("bottom", "Tick Index")
+    img = pg.ImageItem()
+    img.setLookupTable(VOLUME_LUT)
+    p.addItem(img)
+    edge = lambda color: _fast(p.plot([], [], pen=pg.mkPen(color=color, width=1.5), connect='finite'))
+    lime_line, brown_line = edge((110, 170, 0)), edge((139, 69, 19))
+    ltp_line = _fast(p.plot([], [], pen=pg.mkPen(color=(220, 0, 0), width=2)))
+    win.show()
+    return {"app": app, "windows": (win,), "p_combined": p, "img": img, "ltp_line": ltp_line,
+            "lime_line": lime_line, "brown_line": brown_line, "caches": {}, "side": "total"}
+
+
+def render_volume(instance, w):
+    """One frame of the volume scene for w['side']. A side switch replaces the
+    instance's cache, so only the side on screen is kept."""
+    rows = int(instance.curr_time_idx)
+    if rows < 1:
+        return
+    min_idx, max_idx = _active_price_bounds(instance.aggdf_buy, instance.aggdf_sell)
+    c = w["caches"].get(id(instance))
+    if c is None or c.side != w["side"]:
+        c = w["caches"][id(instance)] = _VolumeCache(w["side"])
+    c.update(instance, rows, min_idx, max_idx)
+
+    lo, hi = float(c.lo), float(c.hi)
+    w["img"].setImage(_fit_rows(c.img[:rows]), autoLevels=False, levels=(0, 255))
+    w["img"].setRect(QRectF(0, lo, rows, max(1.0, hi - lo + 1.0)))
+    ltp = instance.ltpdf[:rows, 0].astype(float)
+    x = np.arange(rows, dtype=float)
+    ok = np.isfinite(ltp) & (ltp != 0)
+    w["ltp_line"].setData(x[ok], ltp[ok])
+    w["lime_line"].setData(x, c.lime_lo[:rows])
+    w["brown_line"].setData(x, c.brown_hi[:rows])
+    w["p_combined"].setYRange(lo, hi, padding=0)
+
+
 def _draw_align(w, instance, align):
     """Entry/exit markers at their rows in this instance (a day's rows start at
     instance.day_starts[date]; 0 for a today-only instance), target/stop lines
@@ -579,15 +631,18 @@ def _sync_day_lines(w, day_starts):
         w["p_combined"].addItem(lines[date_str])
 
 
-def variant_window(variants, title="Lookback", align=None):
+def variant_window(variants, title="Lookback", align=None, volume=False):
     """
     One combined window plus a dropdown choosing which instance it draws, so
     only one variant pays the render cost at a time. variants: {label: callable
     returning the instance, or None while it is still loading}. Defaults to the
     second entry (the first lookback), since the daily scene already shows today.
+
+    volume=True draws the volume heatmap (render_volume) instead of the state
+    map, with a second dropdown for the side (Total / Buy / Sell); align is unused.
     """
-    w = build_windows(combined_only=True, title=title)
-    w["align"] = align
+    w = build_volume_window(title) if volume else build_windows(combined_only=True, title=title)
+    w["align"] = None if volume else align
     combo = QtWidgets.QComboBox()
     combo.addItems(list(variants))
     combo.setCurrentIndex(min(1, len(variants) - 1))
@@ -600,8 +655,12 @@ def variant_window(variants, title="Lookback", align=None):
             w["p_combined"].setTitle(f"{label} (loading history...)")
             _sync_day_lines(w, {})
             return
-        w["p_combined"].setTitle(f"{label} State (0..15)")
-        render(inst, w)
+        if volume:
+            w["p_combined"].setTitle(f"{label} Volume ({w['side']})")
+            render_volume(inst, w)
+        else:
+            w["p_combined"].setTitle(f"{label} State (0..15)")
+            render(inst, w)
         _sync_day_lines(w, inst.day_starts)
 
     combo.currentTextChanged.connect(lambda _: draw())
@@ -610,7 +669,15 @@ def variant_window(variants, title="Lookback", align=None):
     box = QtWidgets.QWidget()
     box.setWindowTitle(title)
     layout = QtWidgets.QVBoxLayout(box)
-    layout.addWidget(combo)
+    controls = QtWidgets.QHBoxLayout()
+    controls.addWidget(combo, stretch=1)
+    if volume:
+        side_combo = QtWidgets.QComboBox()
+        side_combo.addItems(["Total", "Buy", "Sell"])
+        side_combo.currentTextChanged.connect(lambda t: (w.update(side=t.lower()), draw()))
+        controls.addWidget(side_combo)
+        w["side_combo"] = side_combo
+    layout.addLayout(controls)
     layout.addWidget(w["windows"][0])
     box.resize(1400, 800)
     box.show()
