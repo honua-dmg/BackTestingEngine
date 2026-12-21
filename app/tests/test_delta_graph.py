@@ -95,7 +95,15 @@ def test_scale_rows():
         warnings.simplefilter("error")
         out = _scale_rows(np.array([[0., 1., 4.], [0., 0., 0.]]))
     assert out.dtype == np.uint8
-    assert out.tolist() == [[0, 127, 255], [0, 0, 0]]
+    assert out.tolist() == [[0, 63, 255], [0, 0, 0]]            # linear share of the row's max
+
+
+def test_smooth_prices_is_a_centred_mean_over_price():
+    import numpy as np
+    from live.delta_graph import _smooth_prices
+    out = _smooth_prices(np.array([[0., 0., 9., 0., 0.]]), 3)
+    assert np.allclose(out, [[0, 3, 3, 3, 0]])                  # zeros beyond the edges
+    assert np.allclose(_smooth_prices(np.array([[1., 2.]]), 1), [[1, 2]])
 
 
 def _volume_ticks(seed=3):
@@ -135,7 +143,7 @@ def _expected_volume(inst, n, lo, hi, side):
 def test_volume_cache_matches_direct_profiles(monkeypatch):
     import numpy as np
     from live.align_signals import zone_edges
-    from live.delta_graph import (_VolumeCache, _scale_rows, _active_price_bounds,
+    from live.delta_graph import (_VolumeCache, _scale_rows, _smooth_prices, _active_price_bounds,
                                   _combined_codes, COMPONENT_SPECS)
     ticks = _volume_ticks()
     for side in ('total', 'buy', 'sell'):
@@ -149,7 +157,7 @@ def test_volume_cache_matches_direct_profiles(monkeypatch):
 
             vol = _expected_volume(inst, n, lo, hi, side)
             assert (cache.lo, cache.hi) == (inst.base_ltp + lo, inst.base_ltp + hi)
-            assert np.array_equal(cache.img[:n], _scale_rows(vol))
+            assert np.array_equal(cache.img[:n], _scale_rows(_smooth_prices(vol)))
             assert np.allclose(cache.running, vol[-1])
             arrs = [getattr(inst, key)[s][:n, lo:hi + 1] for _, key, s, _ in COMPONENT_SPECS]
             exp_lime, exp_brown = zone_edges(_combined_codes(*arrs), inst.base_ltp + lo)
@@ -211,3 +219,18 @@ def test_volume_edge_lines_break_where_colour_missing():
         assert vw[key].opts["connect"] == "finite"
         _, ys = vw[key].getData()
         assert np.isnan(ys).any() and not (ys == 0).any()
+
+
+def test_lookback_dropdowns_are_linked():
+    import pyqtgraph as pg
+    from live.delta_graph import _lookback_windows
+    pg.mkQApp()
+    ticks = _volume_ticks()
+    insts = {k: _parsed(ticks[:n]) for k, n in (("Today only", 60), ("Lookback A", 120), ("Lookback B", 240))}
+    state_w, vol_w = _lookback_windows({k: (lambda i=i: i) for k, i in insts.items()})
+    state_w["combo"].setCurrentText("Lookback B")
+    assert vol_w["combo"].currentText() == "Lookback B"
+    assert "Lookback B Volume" in vol_w["p_combined"].titleLabel.text
+    vol_w["combo"].setCurrentText("Today only")
+    assert state_w["combo"].currentText() == "Today only"
+    assert "Today only State" in state_w["p_combined"].titleLabel.text

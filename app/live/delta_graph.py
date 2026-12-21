@@ -349,13 +349,24 @@ class _RowCache:
 # ltpdf columns holding each side's per-tick volume (1 buy, 2 sell).
 _SIDE_COLS = {'buy': (1,), 'sell': (2,), 'total': (1, 2)}
 _VOLUME_CHUNK = 512   # rows rebuilt per numpy pass: bounds the (rows x prices) scratch
+# Points of price averaged per cell, for display only: raw 1-point volume alternates
+# bin to bin and hides the clusters. A knob: lower it to see finer structure.
+VOLUME_SMOOTH = 9
+
+
+def _smooth_prices(vol, k=VOLUME_SMOOTH):
+    """Centred k-point mean along price (axis 1), zeros beyond the edges."""
+    if k <= 1:
+        return vol
+    c = np.cumsum(np.pad(vol, ((0, 0), (k // 2 + 1, k - 1 - k // 2))), axis=1)
+    return (c[:, k:] - c[:, :-k]) / k
 
 
 def _scale_rows(vol):
-    """Per row: sqrt(volume / that row's max) as 0..255 uint8; an all-zero row stays 0."""
+    """Per row: volume / that row's max as 0..255 uint8; an all-zero row stays 0."""
     peak = vol.max(axis=1, keepdims=True)
     frac = np.divide(vol, peak, out=np.zeros(vol.shape), where=peak > 0)
-    return (np.sqrt(frac) * 255).astype(np.uint8)
+    return (frac * 255).astype(np.uint8)
 
 
 class _VolumeCache:
@@ -414,7 +425,7 @@ class _VolumeCache:
             rows, cols, vol = self._ticks(inst, a, b)
             d[rows, cols] = vol                       # one tick per row
             snap = self.running + np.cumsum(d, axis=0)
-            self.img[a:b] = _scale_rows(snap)
+            self.img[a:b] = _scale_rows(_smooth_prices(snap))
             self.running = snap[-1].copy()
 
         from live.align_signals import zone_edges  # align_signals imports this module lazily too
@@ -497,7 +508,9 @@ def build_volume_window(title="Volume"):
     img = pg.ImageItem()
     img.setLookupTable(VOLUME_LUT)
     p.addItem(img)
-    edge = lambda color: _fast(p.plot([], [], pen=pg.mkPen(color=color, width=1.5), connect='finite'))
+    # White halo under each edge line so it reads on dark volume as well as on white.
+    edge = lambda color: _fast(p.plot([], [], pen=pg.mkPen(color=color, width=2.5), connect='finite',
+                                      shadowPen=pg.mkPen(color=(255, 255, 255), width=5)))
     lime_line, brown_line = edge((110, 170, 0)), edge((139, 69, 19))
     ltp_line = _fast(p.plot([], [], pen=pg.mkPen(color=(220, 0, 0), width=2)))
     win.show()
@@ -603,12 +616,13 @@ def delta_graph(instance, multiday=None, align=None):
         variants = {"Today only": lambda: instance}
         # A feed's instance is None until its history is folded in.
         variants.update({label: (lambda f=feed: f.instance) for label, feed in multiday.items()})
-        vw = variant_window(variants, align=align)
+        vw, volw = _lookback_windows(variants, align=align)
         vtimer = pg.QtCore.QTimer()
         vtimer.timeout.connect(vw["draw"])
+        vtimer.timeout.connect(volw["draw"])
         vtimer.start(MULTIDAY_REFRESH_MS)
         vw["timer"] = vtimer
-        w["multiday"] = vw  # keep the scene and its timer referenced, or Qt drops them
+        w["multiday"], w["volume"] = vw, volw  # keep the scenes and timer referenced, or Qt drops them
 
     w["app"].exec()
 
@@ -687,6 +701,17 @@ def variant_window(variants, title="Lookback", align=None, volume=False):
     return w
 
 
+def _lookback_windows(variants, align=None):
+    """The state lookback window and the volume window over the same variants,
+    their dropdowns linked: picking one in either switches both. Qt emits no
+    signal when the text is already current, so the link doesn't loop."""
+    state_w = variant_window(variants, align=align)
+    vol_w = variant_window(variants, title="Volume", volume=True)
+    state_w["combo"].currentTextChanged.connect(vol_w["combo"].setCurrentText)
+    vol_w["combo"].currentTextChanged.connect(state_w["combo"].setCurrentText)
+    return state_w, vol_w
+
+
 def show_static(instance, others=None, align=None):
     """
     Render an already-parsed instance once and block on the Qt loop.
@@ -699,5 +724,5 @@ def show_static(instance, others=None, align=None):
     if others:
         variants = {"Today only": lambda: instance}
         variants.update({label: (lambda i=inst: i) for label, inst in others.items()})
-        w["others"] = variant_window(variants, align=align)
+        w["others"], w["volume"] = _lookback_windows(variants, align=align)
     w["app"].exec()
