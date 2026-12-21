@@ -59,31 +59,6 @@ def _fast(curve):
     return curve
 
 
-def _make_component_map(arr, true_code):
-    out = np.zeros_like(arr, dtype=np.uint8)
-    valid = ~np.isnan(arr)
-    out[valid] = np.where(arr[valid] >= 0, true_code, 0).astype(np.uint8)
-    out[~valid] = 16
-    return out
-
-
-def _active_bounds_series(arr, min_idx, base_ltp):
-    """Per-row min/max active LTP lines for a component array."""
-    price_axis = base_ltp + np.arange(min_idx, min_idx + arr.shape[1], dtype=float)
-    active = (~np.isnan(arr)) & (arr >= 0)
-
-    min_series = np.full(arr.shape[0], np.nan, dtype=float)
-    max_series = np.full(arr.shape[0], np.nan, dtype=float)
-
-    valid_rows = np.any(active, axis=1)
-    if np.any(valid_rows):
-        per_row_prices = np.where(active, price_axis[np.newaxis, :], np.nan)
-        min_series[valid_rows] = np.nanmin(per_row_prices[valid_rows], axis=1)
-        max_series[valid_rows] = np.nanmax(per_row_prices[valid_rows], axis=1)
-
-    return min_series, max_series
-
-
 BASE_LUT = np.array([
     [255,   0,   0, 170],   # 0  Red
     [  0, 114, 178, 170],   # 1  Blue
@@ -108,54 +83,88 @@ FULL_LUT = np.zeros((256, 4), dtype=np.ubyte)
 FULL_LUT[:17] = BASE_LUT
 
 
-def _build_detail_windows(win_components):
-    """The four component heatmaps: everything but the combined plot."""
-    comp_plots, comp_imgs, comp_ltps = [], [], []
-    min_lines, max_lines = [], []
-
-    for i, (label, arr_key, side, code) in enumerate(COMPONENT_SPECS):
-        row, col = divmod(i, 2)
-
-        p = win_components.addPlot(row=row, col=col, title=f"{label} (0/{code}/T)")
-        p.showGrid(x=True, y=True, alpha=0.15)
-        p.setLabel("left", "LTP")
-        p.setLabel("bottom", "Tick Index")
-        img = pg.ImageItem()
-        img.setLookupTable(FULL_LUT)
-        p.addItem(img)
-        ltp_c = _fast(p.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2)))
-        comp_plots.append(p)
-        comp_imgs.append(img)
-        comp_ltps.append(ltp_c)
-
-        # Min/max active LH/HL boundary lines (previously notebook-only).
-        min_lines.append(_fast(p.plot([], [], pen=pg.mkPen(color=(128, 0, 128), width=4.0), name="Min LH/HL")))
-        max_lines.append(_fast(p.plot([], [], pen=pg.mkPen(color=(0, 0, 0), width=4.0), name="Max LH/HL")))
+LIME, BROWN = 5, 10  # combined codes; lime's bottom and brown's top bound the transition zone
+# One colour per lookback in the zones window, cycled.
+ZONE_COLORS = [(230, 25, 75), (60, 180, 75), (0, 130, 200), (245, 130, 48),
+               (145, 30, 180), (0, 128, 128), (128, 128, 0), (240, 50, 230)]
 
 
-    master = comp_plots[0]
-    for p in comp_plots[1:]:
-        p.setXLink(master)
-        p.setYLink(master)
+def _zone_edges(inst, start, stop):
+    """Lime's bottom and brown's top, in price, for rows [start, stop): the
+    transition zone's edges. NaN where that colour is absent from the row."""
+    lo, hi = _active_price_bounds(inst.aggdf_buy, inst.aggdf_sell)
+    codes = _combined_codes(*[getattr(inst, key)[side][start:stop, lo:hi + 1]
+                              for _, key, side, _ in COMPONENT_SPECS])
+    prices = inst.base_ltp + np.arange(lo, hi + 1, dtype=float)
+    lime_lo = np.where(codes == LIME, prices, np.inf).min(1)
+    brown_hi = np.where(codes == BROWN, prices, -np.inf).max(1)
+    return (np.where(np.isfinite(lime_lo), lime_lo, np.nan),
+            np.where(np.isfinite(brown_hi), brown_hi, np.nan))
 
-    return comp_plots, comp_imgs, comp_ltps, min_lines, max_lines
+
+class _ZoneCache:
+    """One lookback's zone edges over today's rows (from its last day start).
+    Rows never change after their tick, so each frame computes only new rows."""
+
+    def __init__(self):
+        self.lime = self.brown = np.zeros(0)
+
+    def update(self, inst):
+        done = max(inst.day_starts.values(), default=0) + len(self.lime)
+        if inst.curr_time_idx > done:
+            lime, brown = _zone_edges(inst, done, inst.curr_time_idx)
+            self.lime = np.concatenate([self.lime, lime])
+            self.brown = np.concatenate([self.brown, brown])
 
 
-def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
+def _build_zones_window(win_zones):
+    """Today's LTP with each lookback's transition-zone edges."""
+    p = win_zones.addPlot(title="Transition zones: solid = lime bottom, dashed = brown top")
+    p.showGrid(x=True, y=True, alpha=0.15)
+    p.setLabel("left", "LTP")
+    p.setLabel("bottom", "Tick Index")
+    p.addLegend()
+    ltp = _fast(p.plot([], [], pen=pg.mkPen(color=(0, 0, 0), width=2), name="LTP"))
+    return p, ltp
+
+
+def _render_zones(w, x_ltp, y_ltp):
+    w["zone_ltp"].setData(x_ltp, y_ltp)
+    for label, get in w["zone_sources"].items():
+        inst = get()  # a live feed's instance is None until its history loads
+        if inst is None or inst.curr_time_idx == 0:
+            continue
+        z = w["zone_caches"].setdefault(id(inst), _ZoneCache())
+        z.update(inst)
+        if label not in w["zone_lines"]:
+            color = ZONE_COLORS[len(w["zone_lines"]) % len(ZONE_COLORS)]
+            dash = QtCore.Qt.PenStyle.DashLine
+            w["zone_lines"][label] = (
+                _fast(w["p_zones"].plot([], [], pen=pg.mkPen(color=color, width=2), name=label)),
+                _fast(w["p_zones"].plot([], [], pen=pg.mkPen(color=color, width=2, style=dash))),
+            )
+        x = np.arange(len(z.lime), dtype=float)  # lookback's today row i == today's row i
+        lime_c, brown_c = w["zone_lines"][label]
+        lime_c.setData(x, z.lime)  # NaN rows (colour absent) draw as gaps
+        brown_c.setData(x, z.brown)
+
+
+def build_windows(combined_only=False, title="Combined", zone_sources=None):
     """
     Build the two-window Qt scene and return handles to everything render()
-    writes into. sync_ranges links pan/zoom across all windows (the notebook's
-    behaviour); the live graph leaves it off and only links the component plots.
+    writes into: the combined heatmap, and a zones window (x-linked to it)
+    with today's LTP and each lookback's transition-zone edges.
 
     combined_only builds just the combined window (the lookback graph).
+    zone_sources: {label: callable returning a lookback instance or None}.
     """
     app = pg.mkQApp("Delta Analysis")
 
     win_combined = pg.GraphicsLayoutWidget(title=title)
     windows = [win_combined]
     if not combined_only:
-        win_components = pg.GraphicsLayoutWidget(title="Components")
-        windows.append(win_components)
+        win_zones = pg.GraphicsLayoutWidget(title="Zones")
+        windows.append(win_zones)
     for w in windows:
         w.setBackground("white")
 
@@ -181,13 +190,6 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
     vol_sell = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
                              brush=pg.mkBrush(200, 0, 0, 200))
 
-    comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = [], [], [], [], []
-    if not combined_only:
-        comp_plots, comp_imgs, comp_ltps, min_lines, max_lines = _build_detail_windows(win_components)
-
-    for w in windows:
-        w.show()
-
     w = {
         "app": app,
         "windows": tuple(windows),
@@ -195,45 +197,20 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
         "p_combined": p_combined,
         "img_combined": img_combined,
         "ltp_line_combined": ltp_line_combined,
-        "comp_plots": comp_plots,
-        "comp_imgs": comp_imgs,
-        "comp_ltps": comp_ltps,
-        "min_lines": min_lines,
-        "max_lines": max_lines,
         "vol_buy": vol_buy,
         "vol_sell": vol_sell,
         "caches": {},  # id(instance) -> _RowCache
     }
+    if not combined_only:
+        p_zones, zone_ltp = _build_zones_window(win_zones)
+        # x only: zone edges of wide lookbacks sit far outside today's price range
+        p_zones.setXLink(p_combined)
+        w.update(p_zones=p_zones, zone_ltp=zone_ltp, zone_sources=zone_sources or {},
+                 zone_lines={}, zone_caches={})  # label -> (lime, brown) curves; id(inst) -> _ZoneCache
 
-    if sync_ranges:
-        _link_all_ranges(w)
-
+    for win in windows:
+        win.show()
     return w
-
-
-def _link_all_ranges(w):
-    """Pan/zoom one plot, move them all. Guarded against the feedback loop."""
-    all_plots = [w["p_combined"]] + w["comp_plots"]
-    guard = {"busy": False}
-
-    def _sync(src_vb, ranges):
-        if guard["busy"]:
-            return
-        guard["busy"] = True
-        try:
-            (x0, x1), (y0, y1) = ranges
-            for p in all_plots:
-                vb = p.getViewBox()
-                if vb is src_vb:
-                    continue
-                vb.setXRange(x0, x1, padding=0)
-                vb.setYRange(y0, y1, padding=0)
-        finally:
-            guard["busy"] = False
-
-    for p in all_plots:
-        p.getViewBox().sigRangeChanged.connect(_sync)
-    w["_range_sync"] = _sync  # keep the callback alive
 
 
 def components(instance):
@@ -266,9 +243,6 @@ def _combined_codes(hl_buy, lh_buy, hl_sell, lh_sell):
     return heatmap
 
 
-SERIES = ("lo_price", "hi_price")  # per-row active price bounds (component plots)
-
-
 class _RowCache:
     """
     Everything render() derives per row, for one instance in one scene.
@@ -277,26 +251,20 @@ class _RowCache:
     rows added since the last one, instead of the whole session (~280 ms on a
     20-day lookback). The active price range only widens (aggdf only grows),
     and a newly active price is NaN in every older row, so widening just pads
-    the old rows with 16 (transparent) and leaves their per-row series untouched.
+    the old rows with 16 (transparent).
     """
 
-    def __init__(self, detail):
-        self.detail = detail      # also keep the 4 component maps + boundary lines
+    def __init__(self):
         self.rows = 0
         self.lo = self.hi = None  # prices of the first/last cached column
         self.heat = None          # (capacity, width) uint8 combined codes
-        self.comp = []            # 4 x (capacity, width) uint8 component codes
-        # per-row series, per component in COMPONENT_SPECS order
-        self.series = {k: [np.zeros(0) for _ in COMPONENT_SPECS] for k in SERIES}
 
     def _realloc(self, lo, hi, capacity):
-        new = [np.full((capacity, hi - lo + 1), 16, dtype=np.uint8)
-               for _ in range(5 if self.detail else 1)]
+        new = np.full((capacity, hi - lo + 1), 16, dtype=np.uint8)
         if self.heat is not None:
             off = self.lo - lo
-            for dst, src in zip(new, [self.heat] + self.comp):
-                dst[:self.rows, off:off + src.shape[1]] = src[:self.rows]
-        self.heat, self.comp = new[0], new[1:]
+            new[:self.rows, off:off + self.heat.shape[1]] = self.heat[:self.rows]
+        self.heat = new
         self.lo, self.hi = lo, hi
 
     def update(self, inst, rows_used, min_idx, max_idx):
@@ -313,27 +281,7 @@ class _RowCache:
         cols = slice(first_col, self.hi - inst.base_ltp + 1)
         arrs = [getattr(inst, key)[side][s:rows_used, cols] for _, key, side, _ in COMPONENT_SPECS]
         self.heat[s:rows_used] = _combined_codes(*arrs)
-
-        if self.detail:
-            for i, (arr, (_, _, _, code)) in enumerate(zip(arrs, COMPONENT_SPECS)):
-                self.comp[i][s:rows_used] = _make_component_map(arr, code)
-                lo_p, hi_p = _active_bounds_series(arr, first_col, inst.base_ltp)
-                self.series["lo_price"][i] = np.concatenate([self.series["lo_price"][i], lo_p])
-                self.series["hi_price"][i] = np.concatenate([self.series["hi_price"][i], hi_p])
         self.rows = rows_used
-
-
-def _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used):
-    """Component heatmap and its boundary lines for one signal."""
-    w["comp_imgs"][i].setImage(_fit_rows(c.comp[i][:rows_used]), autoLevels=False)
-    w["comp_imgs"][i].setRect(rect)
-    w["comp_ltps"][i].setData(x_ltp, y_ltp)
-
-    # Min/max active LH/HL boundary lines on the component plot.
-    min_series, max_series = c.series["lo_price"][i], c.series["hi_price"][i]
-    fin_min, fin_max = np.isfinite(min_series), np.isfinite(max_series)
-    w["min_lines"][i].setData(row_x[fin_min], min_series[fin_min])
-    w["max_lines"][i].setData(row_x[fin_max], max_series[fin_max])
 
 
 def render(instance, w):
@@ -344,7 +292,7 @@ def render(instance, w):
 
     min_idx, max_idx = _active_price_bounds(instance.aggdf_buy, instance.aggdf_sell)
     # One cache per instance: the lookback window switches instances.
-    c = w["caches"].setdefault(id(instance), _RowCache(detail=not w["combined_only"]))
+    c = w["caches"].setdefault(id(instance), _RowCache())
     c.update(instance, rows_used, min_idx, max_idx)
 
     min_ltp, max_ltp = float(c.lo), float(c.hi)
@@ -367,13 +315,12 @@ def render(instance, w):
     w["vol_sell"].setData(edges, instance.ltpdf[:rows_used, 2].astype(float))
 
     if not w["combined_only"]:
-        for i in range(len(COMPONENT_SPECS)):
-            _render_component(w, i, c, rect, x_ltp, y_ltp, row_x, rows_used)
+        _render_zones(w, x_ltp, y_ltp)
 
 
 def delta_graph(instance, multiday=None):
     """
-    Launch the live 4-window PyQtGraph visualization.
+    Launch the live PyQtGraph visualization (combined + zones windows).
     Blocks on app.exec() — must be called from the main thread.
 
     multiday: {label: live.multiday.MultiDayFeed}. Opens one more combined
@@ -382,7 +329,9 @@ def delta_graph(instance, multiday=None):
     while instance.curr_time_idx == 0:
         time.sleep(0.05)
 
-    w = build_windows()
+    # A feed's instance is None until its history is folded in.
+    w = build_windows(zone_sources={label: (lambda f=feed: f.instance)
+                                    for label, feed in (multiday or {}).items()})
     timer = pg.QtCore.QTimer()
     timer.timeout.connect(lambda: render(instance, w))
     timer.start(50)
@@ -465,7 +414,7 @@ def show_static(instance, others=None):
     Same scene as the live graph; no polling. others: {label: instance} shown
     in one more combined window with a dropdown (the notebook's lookbacks).
     """
-    w = build_windows(sync_ranges=True)
+    w = build_windows(zone_sources={label: (lambda i=inst: i) for label, inst in (others or {}).items()})
     render(instance, w)
     if others:
         variants = {"Today only": lambda: instance}
