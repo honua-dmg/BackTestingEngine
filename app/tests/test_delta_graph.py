@@ -2,6 +2,11 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 
+# Qt windows made by tests stay referenced for the whole run: when Python
+# collects a shown window while Qt still holds it, a later test segfaults.
+_ALIVE = []
+
+
 def test_delta_graph_importable():
     import live.delta_graph  # noqa: F401
 
@@ -198,6 +203,7 @@ def test_volume_window_loading_and_switch():
     pg.mkQApp()
     inst = _parsed(_volume_ticks())
     vw = variant_window({"Today only": lambda: inst, "Lookback A": lambda: None}, title="Volume", volume=True)
+    _ALIVE.append(vw)
     assert vw["combo"].currentText() == "Lookback A"          # still loading
     assert "loading" in vw["p_combined"].titleLabel.text
     vw["combo"].setCurrentText("Today only")
@@ -215,6 +221,7 @@ def test_volume_edge_lines_break_where_colour_missing():
     pg.mkQApp()
     inst = _parsed(_volume_ticks()[:40])                      # first row: one price, no lime/brown
     vw = variant_window({"Today only": lambda: inst}, title="Volume", volume=True)
+    _ALIVE.append(vw)
     for key in ("lime_line", "brown_line"):
         assert vw[key].opts["connect"] == "finite"
         _, ys = vw[key].getData()
@@ -228,6 +235,7 @@ def test_lookback_dropdowns_are_linked():
     ticks = _volume_ticks()
     insts = {k: _parsed(ticks[:n]) for k, n in (("Today only", 60), ("Lookback A", 120), ("Lookback B", 240))}
     state_w, vol_w = _lookback_windows({k: (lambda i=i: i) for k, i in insts.items()})
+    _ALIVE.extend([state_w, vol_w])
     state_w["combo"].setCurrentText("Lookback B")
     assert vol_w["combo"].currentText() == "Lookback B"
     assert "Lookback B Volume" in vol_w["p_combined"].titleLabel.text
@@ -264,6 +272,7 @@ def test_failed_volume_update_is_rebuilt_next_frame(monkeypatch):
     pg.mkQApp()
     inst = _parsed(_volume_ticks())
     w = dg.build_volume_window()
+    _ALIVE.append(w)
     monkeypatch.setattr(dg, "_VOLUME_CHUNK", 50)
     real, calls = dg._smooth_prices, {"n": 0}
     def flaky(vol, *a):                       # fail on the 2nd chunk, after running has moved
@@ -278,3 +287,16 @@ def test_failed_volume_update_is_rebuilt_next_frame(monkeypatch):
     fresh = dg._VolumeCache('total')
     fresh.update(inst, inst.curr_time_idx, *dg._active_price_bounds(inst.aggdf_buy, inst.aggdf_sell))
     assert np.array_equal(w["img"].image, fresh.img[:inst.curr_time_idx])
+
+
+def test_lookback_state_window_has_no_volume_bars():
+    import pyqtgraph as pg
+    from live.delta_graph import build_windows, variant_window
+    pg.mkQApp()
+    inst = _parsed(_volume_ticks())
+    lw = variant_window({"Today only": lambda: inst, "Lookback A": lambda: inst})
+    assert lw["vol_buy"] is None and lw["vol_sell"] is None    # drew without them
+    assert "Lookback A State" in lw["p_combined"].titleLabel.text
+    daily = build_windows()
+    _ALIVE.extend([lw, daily])
+    assert daily["vol_buy"] is not None                        # daily window keeps its bars

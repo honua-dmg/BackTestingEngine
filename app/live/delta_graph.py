@@ -170,16 +170,19 @@ def build_windows(sync_ranges=False, combined_only=False, title="Combined"):
     ltp_line_combined = _fast(p_combined.plot([], [], pen=pg.mkPen(color=(0, 0, 255), width=2)))
 
     # Per-tick traded volume from ltpdf: buy green, sell red. A tick is one or
-    # the other, so the two step curves never overlap.
-    p_volume = win_combined.addPlot(row=1, col=0)
-    p_volume.setMaximumHeight(VOLUME_HEIGHT_PX)
-    p_volume.setXLink(p_combined)
-    p_volume.setLabel("left", "Vol")
-    p_volume.showGrid(x=True, y=True, alpha=0.15)
-    vol_buy = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
-                            brush=pg.mkBrush(0, 150, 0, 200))
-    vol_sell = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
-                             brush=pg.mkBrush(200, 0, 0, 200))
+    # the other, so the two step curves never overlap. Daily window only: the
+    # lookback (combined_only) window has the volume heatmap window instead.
+    vol_buy = vol_sell = None
+    if not combined_only:
+        p_volume = win_combined.addPlot(row=1, col=0)
+        p_volume.setMaximumHeight(VOLUME_HEIGHT_PX)
+        p_volume.setXLink(p_combined)
+        p_volume.setLabel("left", "Vol")
+        p_volume.showGrid(x=True, y=True, alpha=0.15)
+        vol_buy = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
+                                brush=pg.mkBrush(0, 150, 0, 200))
+        vol_sell = p_volume.plot([], [], stepMode="center", fillLevel=0, pen=None,
+                                 brush=pg.mkBrush(200, 0, 0, 200))
 
     # Alignment signals (live/align_signals.py): entries, exits, open-trade lines, status.
     mk = lambda sym, color, size=18, width=1.5: pg.ScatterPlotItem(
@@ -483,9 +486,10 @@ def render(instance, w):
     w["p_combined"].setYRange(min_ltp, max_ltp, padding=0)
 
     # Tick i spans [i, i+1], matching the heatmap's rect.
-    edges = np.arange(rows_used + 1, dtype=float)
-    w["vol_buy"].setData(edges, instance.ltpdf[:rows_used, 1].astype(float))
-    w["vol_sell"].setData(edges, instance.ltpdf[:rows_used, 2].astype(float))
+    if w["vol_buy"] is not None:
+        edges = np.arange(rows_used + 1, dtype=float)
+        w["vol_buy"].setData(edges, instance.ltpdf[:rows_used, 1].astype(float))
+        w["vol_sell"].setData(edges, instance.ltpdf[:rows_used, 2].astype(float))
 
     if not w["combined_only"]:
         for i in range(len(COMPONENT_SPECS)):
