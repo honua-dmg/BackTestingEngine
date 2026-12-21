@@ -378,15 +378,20 @@ class _VolumeCache:
     history: aggdf minus every parsed tick is the volume before row 0 (a
     lookback's folded days), and row r adds ticks 0..r. Later updates add only
     the new rows. Prices are absolute (lo/hi), so widening pads with zeros.
+
+    edges_from: a cache of the same instance (another side) whose edges are
+    reused, since they don't depend on the side; only later rows get new ones.
     """
 
-    def __init__(self, side):
+    def __init__(self, side, edges_from=None):
         self.side, self.keep = side, _SIDE_COLS[side]
         self.rows = 0
         self.lo = self.hi = None
         self.img = None                    # (capacity, width) uint8
         self.running = None                # (width,) volume after the last cached row
         self.lime_lo, self.brown_hi = np.zeros(0), np.zeros(0)
+        if edges_from is not None:
+            self.lime_lo, self.brown_hi = edges_from.lime_lo.copy(), edges_from.brown_hi.copy()
 
     def _realloc(self, lo, hi, capacity):
         img, run = np.zeros((capacity, hi - lo + 1), dtype=np.uint8), np.zeros(hi - lo + 1)
@@ -419,6 +424,8 @@ class _VolumeCache:
         s = self.rows
         if s >= rows_used:
             return
+        from live import align_signals              # imports this module lazily too
+        price_cols = slice(self.lo - inst.base_ltp, self.hi - inst.base_ltp + 1)
         for a in range(s, rows_used, _VOLUME_CHUNK):
             b = min(a + _VOLUME_CHUNK, rows_used)
             d = np.zeros((b - a, self.running.size))
@@ -428,12 +435,12 @@ class _VolumeCache:
             self.img[a:b] = _scale_rows(_smooth_prices(snap))
             self.running = snap[-1].copy()
 
-        from live.align_signals import zone_edges  # align_signals imports this module lazily too
-        cols = slice(self.lo - inst.base_ltp, self.hi - inst.base_ltp + 1)
-        arrs = [getattr(inst, key)[side][s:rows_used, cols] for _, key, side, _ in COMPONENT_SPECS]
-        lime_lo, brown_hi = zone_edges(_combined_codes(*arrs), self.lo)
-        self.lime_lo = np.concatenate([self.lime_lo, lime_lo])
-        self.brown_hi = np.concatenate([self.brown_hi, brown_hi])
+            e = max(a, self.lime_lo.size)             # rows whose edges aren't known yet
+            if e < b:                                 # chunked: zone_edges builds (rows x width) int64s
+                arrs = [getattr(inst, key)[side][e:b, price_cols] for _, key, side, _ in COMPONENT_SPECS]
+                lime_lo, brown_hi = align_signals.zone_edges(_combined_codes(*arrs), self.lo)
+                self.lime_lo = np.concatenate([self.lime_lo, lime_lo])
+                self.brown_hi = np.concatenate([self.brown_hi, brown_hi])
         self.rows = rows_used
 
 
@@ -527,8 +534,13 @@ def render_volume(instance, w):
     min_idx, max_idx = _active_price_bounds(instance.aggdf_buy, instance.aggdf_sell)
     c = w["caches"].get(id(instance))
     if c is None or c.side != w["side"]:
-        c = w["caches"][id(instance)] = _VolumeCache(w["side"])
-    c.update(instance, rows, min_idx, max_idx)
+        c = w["caches"][id(instance)] = _VolumeCache(w["side"], edges_from=c)
+    try:
+        c.update(instance, rows, min_idx, max_idx)
+    except Exception:
+        # A half-done update leaves running and rows out of step; rebuild next frame.
+        w["caches"].pop(id(instance), None)
+        raise
 
     lo, hi = float(c.lo), float(c.hi)
     w["img"].setImage(_fit_rows(c.img[:rows]), autoLevels=False, levels=(0, 255))

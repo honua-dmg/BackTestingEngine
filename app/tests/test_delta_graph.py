@@ -234,3 +234,47 @@ def test_lookback_dropdowns_are_linked():
     vol_w["combo"].setCurrentText("Today only")
     assert state_w["combo"].currentText() == "Today only"
     assert "Today only State" in state_w["p_combined"].titleLabel.text
+
+
+def test_volume_edges_chunked_and_kept_across_a_side_switch(monkeypatch):
+    import numpy as np
+    import live.align_signals as al
+    import live.delta_graph as dg
+    calls = []
+    real = al.zone_edges
+    monkeypatch.setattr(al, "zone_edges", lambda codes, base: (calls.append(len(codes)), real(codes, base))[1])
+    monkeypatch.setattr(dg, "_VOLUME_CHUNK", 50)
+    inst = _parsed(_volume_ticks())
+    n = inst.curr_time_idx
+    old = dg._VolumeCache('total')
+    old.update(inst, n, *dg._active_price_bounds(inst.aggdf_buy, inst.aggdf_sell))
+    assert max(calls) <= 50 and sum(calls) == n               # edges built chunk by chunk
+    calls.clear()
+    new = dg._VolumeCache('buy', edges_from=old)              # side switch: edges don't depend on side
+    new.update(inst, n, *dg._active_price_bounds(inst.aggdf_buy, inst.aggdf_sell))
+    assert calls == []
+    assert np.array_equal(new.lime_lo, old.lime_lo, equal_nan=True)
+
+
+def test_failed_volume_update_is_rebuilt_next_frame(monkeypatch):
+    import numpy as np
+    import pyqtgraph as pg
+    import pytest
+    import live.delta_graph as dg
+    pg.mkQApp()
+    inst = _parsed(_volume_ticks())
+    w = dg.build_volume_window()
+    monkeypatch.setattr(dg, "_VOLUME_CHUNK", 50)
+    real, calls = dg._smooth_prices, {"n": 0}
+    def flaky(vol, *a):                       # fail on the 2nd chunk, after running has moved
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("mid-update")
+        return real(vol, *a)
+    monkeypatch.setattr(dg, "_smooth_prices", flaky)
+    with pytest.raises(RuntimeError):
+        dg.render_volume(inst, w)
+    dg.render_volume(inst, w)
+    fresh = dg._VolumeCache('total')
+    fresh.update(inst, inst.curr_time_idx, *dg._active_price_bounds(inst.aggdf_buy, inst.aggdf_sell))
+    assert np.array_equal(w["img"].image, fresh.img[:inst.curr_time_idx])
