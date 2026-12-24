@@ -111,6 +111,36 @@ def test_smooth_prices_is_a_centred_mean_over_price():
     assert np.allclose(_smooth_prices(np.array([[1., 2.]]), 1), [[1, 2]])
 
 
+def test_second_peak_is_a_separate_cluster():
+    import numpy as np
+    from live.delta_graph import _second_peak
+    vol = np.zeros((4, 60))
+    vol[0, [20, 21, 45]] = 100, 95, 85      # 21 is the max's neighbour, not a cluster
+    vol[1, [20, 45, 55]] = 92, 100, 50      # the clusters swapped rank
+    vol[2, 20] = 100                        # only one cluster; row 3 has no volume
+    col, frac = _second_peak(vol)
+    assert list(col[:2]) == [45, 20]
+    assert np.allclose(frac, [0.85, 0.92, 0, 0])
+
+
+def test_second_lines_follow_their_levels():
+    import numpy as np
+    import pyqtgraph as pg
+    from live.delta_graph import variant_window
+    pg.mkQApp()
+    inst = _parsed(_volume_ticks())
+    vw = variant_window({"Today only": lambda: inst}, title="Volume", volume=True)
+    _ALIVE.append(vw)
+    for side in ("Total", "Buy", "Sell"):
+        vw["side_combo"].setCurrentText(side)
+        c = vw["caches"][id(inst)]
+        assert [level for level, _ in vw["second_lines"]] == [0.8, 0.9]
+        for level, line in vw["second_lines"]:
+            shown = ~np.isnan(line.yData)
+            assert np.array_equal(shown, c.second_frac >= level)
+            assert np.array_equal(line.yData[shown], c.second_price[shown])
+
+
 def _volume_ticks(seed=3):
     # random walk that breaks out up, then far down: price range widens both ways
     import numpy as np
@@ -189,6 +219,9 @@ def test_volume_cache_fresh_equals_incremental(monkeypatch):
     assert (fresh.lo, fresh.hi) == (inc.lo, inc.hi)
     assert np.array_equal(fresh.img[:n], inc.img[:n]) and np.allclose(fresh.running, inc.running)
     assert np.array_equal(fresh.lime_lo, inc.lime_lo, equal_nan=True)
+    assert np.allclose(fresh.second_frac, inc.second_frac)
+    shown = fresh.second_frac > 0             # prices survive the range widening
+    assert np.array_equal(fresh.second_price[shown], inc.second_price[shown])
 
 
 def _parsed(ticks):

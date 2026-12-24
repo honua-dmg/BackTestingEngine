@@ -355,6 +355,8 @@ _VOLUME_CHUNK = 512   # rows rebuilt per numpy pass: bounds the (rows x prices) 
 # Points of price averaged per cell, for display only: raw 1-point volume alternates
 # bin to bin and hides the clusters. A knob: lower it to see finer structure.
 VOLUME_SMOOTH = 9
+# (fraction of the max volume, line width) at which the second cluster is drawn.
+SECOND_LEVELS = ((0.8, 1.5), (0.9, 4))
 
 
 def _smooth_prices(vol, k=VOLUME_SMOOTH):
@@ -370,6 +372,22 @@ def _scale_rows(vol):
     peak = vol.max(axis=1, keepdims=True)
     frac = np.divide(vol, peak, out=np.zeros(vol.shape), where=peak > 0)
     return (frac * 255).astype(np.uint8)
+
+
+def _second_peak(smooth):
+    """Per row: (column, fraction of the row's max) of the second-highest volume
+    cluster; fraction 0 where there is none. A cluster is a local maximum at least
+    VOLUME_SMOOTH bins from the max, so the two averages share no raw bin."""
+    # ponytail: a small bump on the max's own slope counts too; require a dip
+    # between the two if that ever shows up as a false second line.
+    rows = np.arange(len(smooth))
+    first = smooth.argmax(axis=1)
+    padded = np.pad(smooth, ((0, 0), (1, 1)))
+    peak = (smooth > padded[:, :-2]) & (smooth >= padded[:, 2:])
+    peak &= np.abs(np.arange(smooth.shape[1]) - first[:, None]) >= VOLUME_SMOOTH
+    others = np.where(peak, smooth, 0.0)
+    second, top = others.argmax(axis=1), smooth[rows, first]
+    return second, np.divide(others[rows, second], top, out=np.zeros(len(smooth)), where=top > 0)
 
 
 class _VolumeCache:
@@ -394,6 +412,7 @@ class _VolumeCache:
         self.img = None                    # (capacity, width) uint8
         self.running = None                # (width,) volume after the last cached row
         self.max_price = np.zeros(0)       # NaN while the side has no volume
+        self.second_price, self.second_frac = np.zeros(0), np.zeros(0)   # see _second_peak
         self.lime_lo, self.brown_hi = np.zeros(0), np.zeros(0)
         if edges_from is not None:
             self.lime_lo, self.brown_hi = edges_from.lime_lo.copy(), edges_from.brown_hi.copy()
@@ -441,6 +460,9 @@ class _VolumeCache:
             self.img[a:b] = _scale_rows(smooth)
             self.max_price = np.concatenate([self.max_price, np.where(
                 smooth.any(axis=1), smooth.argmax(axis=1) + self.lo, np.nan)])
+            second, frac = _second_peak(smooth)
+            self.second_price = np.concatenate([self.second_price, second + float(self.lo)])
+            self.second_frac = np.concatenate([self.second_frac, frac])
             self.running = snap[-1].copy()
 
             e = max(a, self.lime_lo.size)             # rows whose edges aren't known yet
@@ -513,7 +535,8 @@ VOLUME_LUT[:, 3] = np.arange(256)
 
 def build_volume_window(title="Volume"):
     """One plot: per-row volume image, the price line, the max-volume price line
-    (blue) and the lime-bottom / brown-top lines. Keys match what render_volume and _sync_day_lines use."""
+    (blue), the second-highest cluster (magenta: thin from 80% of the max, thick
+    from 90%) and the lime-bottom / brown-top lines. Keys match what render_volume and _sync_day_lines use."""
     app = pg.mkQApp("Delta Analysis")
     win = pg.GraphicsLayoutWidget(title=title)
     win.setBackground("white")
@@ -529,10 +552,14 @@ def build_volume_window(title="Volume"):
                                       shadowPen=pg.mkPen(color=(255, 255, 255), width=5)))
     lime_line, brown_line = edge((110, 170, 0)), edge((139, 69, 19))
     max_line = edge((0, 90, 255))
+    second_lines = [(level, _fast(p.plot([], [], pen=pg.mkPen(color=(230, 0, 200), width=width), connect='finite',
+                                         shadowPen=pg.mkPen(color=(255, 255, 255), width=width + 2))))
+                    for level, width in SECOND_LEVELS]
     ltp_line = _fast(p.plot([], [], pen=pg.mkPen(color=(220, 0, 0), width=2)))
     win.show()
     return {"app": app, "windows": (win,), "p_combined": p, "img": img, "ltp_line": ltp_line,
-            "lime_line": lime_line, "brown_line": brown_line, "max_line": max_line, "caches": {}, "side": "total"}
+            "lime_line": lime_line, "brown_line": brown_line, "max_line": max_line,
+            "second_lines": second_lines, "caches": {}, "side": "total"}
 
 
 def render_volume(instance, w):
@@ -562,6 +589,8 @@ def render_volume(instance, w):
     w["lime_line"].setData(x, c.lime_lo[:rows])
     w["brown_line"].setData(x, c.brown_hi[:rows])
     w["max_line"].setData(x, c.max_price[:rows])
+    for level, line in w["second_lines"]:
+        line.setData(x, np.where(c.second_frac[:rows] >= level, c.second_price[:rows], np.nan))
     w["p_combined"].setYRange(lo, hi, padding=0)
 
 
