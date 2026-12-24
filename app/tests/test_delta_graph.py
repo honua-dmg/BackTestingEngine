@@ -164,6 +164,9 @@ def test_volume_cache_matches_direct_profiles(monkeypatch):
             assert (cache.lo, cache.hi) == (inst.base_ltp + lo, inst.base_ltp + hi)
             assert np.array_equal(cache.img[:n], _scale_rows(_smooth_prices(vol)))
             assert np.allclose(cache.running, vol[-1])
+            smooth = _smooth_prices(vol)
+            exp_max = [r.argmax() + cache.lo if r.any() else np.nan for r in smooth]
+            assert np.array_equal(cache.max_price, exp_max, equal_nan=True)
             arrs = [getattr(inst, key)[s][:n, lo:hi + 1] for _, key, s, _ in COMPONENT_SPECS]
             exp_lime, exp_brown = zone_edges(_combined_codes(*arrs), inst.base_ltp + lo)
             assert np.array_equal(cache.lime_lo, exp_lime, equal_nan=True)
@@ -211,6 +214,8 @@ def test_volume_window_loading_and_switch():
     before = vw["img"].image.copy()
     vw["side_combo"].setCurrentText("Buy")
     assert vw["side"] == "buy" and not np.array_equal(vw["img"].image, before)
+    cache = vw["caches"][id(inst)]
+    assert np.array_equal(vw["max_line"].yData, cache.max_price, equal_nan=True)   # line follows the side
     assert len(vw["caches"]) == 1                              # only the side on screen is kept
 
 

@@ -375,7 +375,8 @@ def _scale_rows(vol):
 class _VolumeCache:
     """
     Per-row volume profile of one side ('total', 'buy' or 'sell') for one
-    instance, as a scaled uint8 image, plus each row's lime bottom / brown top.
+    instance, as a scaled uint8 image, plus each row's max-volume price (of the
+    smoothed profile, so it sits on the darkest cell) and lime bottom / brown top.
 
     The instance keeps only its current aggdf, so the first update rebuilds the
     history: aggdf minus every parsed tick is the volume before row 0 (a
@@ -392,6 +393,7 @@ class _VolumeCache:
         self.lo = self.hi = None
         self.img = None                    # (capacity, width) uint8
         self.running = None                # (width,) volume after the last cached row
+        self.max_price = np.zeros(0)       # NaN while the side has no volume
         self.lime_lo, self.brown_hi = np.zeros(0), np.zeros(0)
         if edges_from is not None:
             self.lime_lo, self.brown_hi = edges_from.lime_lo.copy(), edges_from.brown_hi.copy()
@@ -435,7 +437,10 @@ class _VolumeCache:
             rows, cols, vol = self._ticks(inst, a, b)
             d[rows, cols] = vol                       # one tick per row
             snap = self.running + np.cumsum(d, axis=0)
-            self.img[a:b] = _scale_rows(_smooth_prices(snap))
+            smooth = _smooth_prices(snap)
+            self.img[a:b] = _scale_rows(smooth)
+            self.max_price = np.concatenate([self.max_price, np.where(
+                smooth.any(axis=1), smooth.argmax(axis=1) + self.lo, np.nan)])
             self.running = snap[-1].copy()
 
             e = max(a, self.lime_lo.size)             # rows whose edges aren't known yet
@@ -507,8 +512,8 @@ VOLUME_LUT[:, 3] = np.arange(256)
 
 
 def build_volume_window(title="Volume"):
-    """One plot: per-row volume image, the price line and the lime-bottom /
-    brown-top lines. Keys match what render_volume and _sync_day_lines use."""
+    """One plot: per-row volume image, the price line, the max-volume price line
+    (blue) and the lime-bottom / brown-top lines. Keys match what render_volume and _sync_day_lines use."""
     app = pg.mkQApp("Delta Analysis")
     win = pg.GraphicsLayoutWidget(title=title)
     win.setBackground("white")
@@ -523,10 +528,11 @@ def build_volume_window(title="Volume"):
     edge = lambda color: _fast(p.plot([], [], pen=pg.mkPen(color=color, width=2.5), connect='finite',
                                       shadowPen=pg.mkPen(color=(255, 255, 255), width=5)))
     lime_line, brown_line = edge((110, 170, 0)), edge((139, 69, 19))
+    max_line = edge((0, 90, 255))
     ltp_line = _fast(p.plot([], [], pen=pg.mkPen(color=(220, 0, 0), width=2)))
     win.show()
     return {"app": app, "windows": (win,), "p_combined": p, "img": img, "ltp_line": ltp_line,
-            "lime_line": lime_line, "brown_line": brown_line, "caches": {}, "side": "total"}
+            "lime_line": lime_line, "brown_line": brown_line, "max_line": max_line, "caches": {}, "side": "total"}
 
 
 def render_volume(instance, w):
@@ -555,6 +561,7 @@ def render_volume(instance, w):
     w["ltp_line"].setData(x[ok], ltp[ok])
     w["lime_line"].setData(x, c.lime_lo[:rows])
     w["brown_line"].setData(x, c.brown_hi[:rows])
+    w["max_line"].setData(x, c.max_price[:rows])
     w["p_combined"].setYRange(lo, hi, padding=0)
 
 
